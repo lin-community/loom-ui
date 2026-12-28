@@ -234,14 +234,14 @@ pub fun IsSafeUrl(url: String) -> Bool {
 			i += 1
 			continue
 		}
-		if b == '/' as U8 || b == '?' as U8 || b == '#' as U8 {
-			// Protocol-relative `//host` is rejected to prevent unexpected cross-origin redirects.
-			if schemeLen == 0 && b == '/' as U8 {
+		if b == '/' as U8 || b == '\\' as U8 || b == '?' as U8 || b == '#' as U8 {
+			// Reject protocol-relative `//host`, `/\host`, `\/host`, and `\\host` variants.
+			if schemeLen == 0 && (b == '/' as U8 || b == '\\' as U8) {
 				var j = i + 1
 				for j < n && (bytes[j] <= 0x20u8 || bytes[j] == 0x7Fu8) {
 					j += 1
 				}
-				if j < n && bytes[j] == '/' as U8 {
+				if j < n && (bytes[j] == '/' as U8 || bytes[j] == '\\' as U8) {
 					return false
 				}
 			}

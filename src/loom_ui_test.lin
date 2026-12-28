@@ -45,6 +45,10 @@ fun TestXssEscapingUrlSchemeAndAttrHardening(t: ^testing.Test) {
 	t.Assert(!IsSafeUrl("DATA:text/html;base64,PHNjcmlwdD4="))
 	t.Assert(!IsSafeUrl("file:///etc/passwd"))
 	t.Assert(!IsSafeUrl("//evil.example/phish"))
+	t.Assert(!IsSafeUrl("/\\evil.example/phish"))
+	t.Assert(!IsSafeUrl("\\/evil.example/phish"))
+	t.Assert(!IsSafeUrl(#"\\evil.example/phish"#))
+	t.Assert(!IsSafeUrl(" /\t\\evil.example/phish"))
 	t.Equal(SanitizeUrl("JaVaScRiPt:alert(1)"), "")
 
 	// Safe URLs.
