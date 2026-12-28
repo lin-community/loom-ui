@@ -1,0 +1,232 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchTableProps() -> DataTableProps {
+	let cols: List[TableColumn] = [
+		TableColumn{
+			key: "id"
+			label: "ID"
+			align: .Left
+			sortable: true
+		},
+		TableColumn{
+			key: "node"
+			label: "Node"
+			align: .Left
+			sortable: true
+		},
+		TableColumn{
+			key: "status"
+			label: "Status"
+			align: .Center
+			sortable: true
+		},
+		TableColumn{
+			key: "rss"
+			label: "RSS"
+			align: .Right
+			sortable: true
+		},
+		TableColumn{
+			key: "qps"
+			label: "QPS"
+			align: .Right
+			sortable: true
+		},
+	]
+	let rows: List[TableRow] = []
+	var i: I64 = 0
+	for i < 100 {
+		rows.Push(TableRow{
+			id: "row-" + i.ToString()
+			cells: [
+				"svc-" + i.ToString(),
+				"edge-node-" + (i % 12).ToString(),
+				if i % 7 == 0 { "degraded" } else { "healthy" },
+				(128 + i * 3).ToString() + " MiB",
+				(1000 + i * 37).ToString(),
+			]
+		})
+		i += 1
+	}
+	DataTableProps{
+		id: "bench-table"
+		caption: "Service Fleet"
+		columns: cols
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 100
+		emptyText: "No services"
+	}
+}
+
+fun MakeBenchTreeProps() -> TreeViewProps {
+	let roots: List[TreeNode] = []
+	var g: I64 = 0
+	for g < 20 {
+		let children: List[TreeNode] = []
+		var c: I64 = 0
+		for c < 9 {
+			children.Push(TreeNode{
+				id: "n-" + g.ToString() + "-" + c.ToString()
+				label: "module_" + c.ToString() + ".lin"
+				badge: if c == 0 { "core" } else { "" }
+				href: "/tree/" + g.ToString() + "/" + c.ToString()
+				expanded: false
+				selected: c == 1
+				children: []
+			})
+			c += 1
+		}
+		roots.Push(TreeNode{
+			id: "g-" + g.ToString()
+			label: "pkg-" + g.ToString()
+			badge: "9"
+			href: "/pkg/" + g.ToString()
+			expanded: true
+			selected: false
+			children: children
+		})
+		g += 1
+	}
+	TreeViewProps{
+		id: "bench-tree"
+		roots: roots
+		maxDepth: 32
+		ariaLabel: "Workspace"
+	}
+}
+
+fun MakeBenchAppShellProps() -> AppShellProps {
+	let nav: List[NavItem] = [
+		NavItem{
+			id: "dash"
+			label: "Dashboard"
+			href: "/"
+			badge: ""
+			requiredRole: ""
+			active: true
+		},
+		NavItem{
+			id: "nodes"
+			label: "Nodes"
+			href: "/nodes"
+			badge: "12"
+			requiredRole: "viewer"
+			active: false
+		},
+		NavItem{
+			id: "edge"
+			label: "Edge Proxy"
+			href: "/edge"
+			badge: ""
+			requiredRole: "viewer"
+			active: false
+		},
+		NavItem{
+			id: "kms"
+			label: "KMS"
+			href: "/kms"
+			badge: "2"
+			requiredRole: "admin"
+			active: false
+		},
+		NavItem{
+			id: "audit"
+			label: "Audit"
+			href: "/audit"
+			badge: ""
+			requiredRole: "admin"
+			active: false
+		},
+	]
+	let cards: List[VNode] = [
+		MetricCard(MetricCardProps{
+			label: "QPS"
+			value: "142,800"
+			unit: "req/s"
+			delta: "+8.4%"
+			trend: .Up
+			statusLabel: "OK"
+			statusTone: .Success
+		}),
+		MetricCard(MetricCardProps{
+			label: "P99 Latency"
+			value: "2.3"
+			unit: "ms"
+			delta: "-14%"
+			trend: .Down
+			statusLabel: "OK"
+			statusTone: .Success
+		}),
+		MetricCard(MetricCardProps{
+			label: "RSS"
+			value: "4.8"
+			unit: "MiB"
+			delta: "0%"
+			trend: .Flat
+			statusLabel: "Optimal"
+			statusTone: .Accent
+		}),
+		MetricCard(MetricCardProps{
+			label: "Alerts"
+			value: "1"
+			unit: ""
+			delta: "+1"
+			trend: .Up
+			statusLabel: "Warn"
+			statusTone: .Warning
+		}),
+	]
+	AppShellProps{
+		appName: "lin-cloud"
+		theme: .Dark
+		userRoles: ["viewer", "admin"]
+		navItems: nav
+		breadcrumbs: [
+			BreadcrumbItem{ label: "Home"; href: "/" },
+			BreadcrumbItem{ label: "Cluster"; href: "/cluster" },
+			BreadcrumbItem{ label: "Overview"; href: "/cluster/overview" },
+		]
+		headerActionsHtml: Badge("Healthy", .Success)
+		content: Div("lui-grid", cards)
+		sidebarFooter: Span("lui-muted", "lin-cloud 0.1.0")
+	}
+}
+
+fun MakeEscapePayload4KB() -> String {
+	let sb = StringBuilder.WithCapacity(4096)
+	let chunk = #"status=ok host=edge-01 msg=<tag attr="val" & 'note'> path=/api/v1/health "#
+	for sb.Len() + chunk.Len() <= 4096 {
+		sb.Append(chunk)
+	}
+	sb.Build()
+}
+
+@Bench
+fun BenchRenderDataTable100Rows(b: ^testing.Bench) {
+	let props = MakeBenchTableProps()
+	b.Iter { => b.Keep(RenderDataTable(props).Len()) }
+}
+
+@Bench
+fun BenchRenderAppShellDashboard(b: ^testing.Bench) {
+	let props = MakeBenchAppShellProps()
+	b.Iter { => b.Keep(RenderAppShell(props).Len()) }
+}
+
+@Bench
+fun BenchRenderTreeView200Nodes(b: ^testing.Bench) {
+	let props = MakeBenchTreeProps()
+	b.Iter { => b.Keep(RenderTreeView(props).Len()) }
+}
+
+@Bench
+fun BenchEscapeHtml4KB(b: ^testing.Bench) {
+	let payload = MakeEscapePayload4KB()
+	b.SetBytes(payload.Len())
+	b.Iter { => b.Keep(EscapeHtml(payload).Len()) }
+}

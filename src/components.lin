@@ -1,0 +1,554 @@
+//! Foundation UI components and form validation for `loom-ui`.
+
+// --- Button ---
+
+pub enum ButtonVariant {
+	Primary
+	Secondary
+	Ghost
+	Danger
+}
+
+def ButtonVariant: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Primary => "primary"
+			.Secondary => "secondary"
+			.Ghost => "ghost"
+			.Danger => "danger"
+		}
+	}
+}
+
+pub enum ButtonSize {
+	Sm
+	Md
+	Lg
+}
+
+def ButtonSize: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Sm => "sm"
+			.Md => "md"
+			.Lg => "lg"
+		}
+	}
+}
+
+pub struct ButtonProps {
+	pub id: String
+	pub label: String
+	pub variant: ButtonVariant
+	pub size: ButtonSize
+	pub loading: Bool
+	pub disabled: Bool
+	pub btnType: String
+	pub ariaLabel: String
+	pub href: String
+}
+
+pub fun DefaultButton(label: String) -> ButtonProps {
+	ButtonProps{
+		id: ""
+		label: label
+		variant: .Primary
+		size: .Md
+		loading: false
+		disabled: false
+		btnType: "button"
+		ariaLabel: ""
+		href: ""
+	}
+}
+
+/// Renders a button or link-button with loading/disabled ARIA state.
+pub fun Button(props: ButtonProps) -> VNode {
+	let isDisabled = props.disabled || props.loading
+	let cls = "lui-btn lui-btn-" + props.variant.ToString() + " lui-btn-" + props.size.ToString() + (if props.loading {
+		" lui-btn-loading"
+	} else {
+		""
+	})
+	let attrs: List[Attr] = [ClassAttr(cls)]
+	if props.id.Len() > 0 {
+		attrs.Push(IdAttr(props.id))
+	}
+	if props.ariaLabel.Len() > 0 {
+		attrs.Push(AriaAttr("label", props.ariaLabel))
+	}
+	if props.loading {
+		attrs.Push(AriaAttr("busy", "true"))
+	}
+
+	let children: List[VNode] = []
+	if props.loading {
+		children.Push(El("span", [ClassAttr("lui-spinner"), AriaAttr("hidden", "true")], []))
+	}
+	children.Push(Txt(props.label))
+
+	if props.href.Len() > 0 && !isDisabled {
+		attrs.Push(HrefAttr(props.href))
+		return El("a", attrs, children)
+	}
+	let btype = if props.btnType == "submit" || props.btnType == "reset" {
+		props.btnType
+	} else {
+		"button"
+	}
+	attrs.Push(NewAttr("type", btype))
+	if isDisabled {
+		attrs.Push(BoolAttr("disabled"))
+		attrs.Push(AriaAttr("disabled", "true"))
+	}
+	El("button", attrs, children)
+}
+
+// --- Badge / Tag ---
+
+pub enum BadgeTone {
+	Neutral
+	Accent
+	Success
+	Warning
+	Danger
+	Info
+}
+
+def BadgeTone: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Neutral => "neutral"
+			.Accent => "accent"
+			.Success => "success"
+			.Warning => "warning"
+			.Danger => "danger"
+			.Info => "info"
+		}
+	}
+}
+
+pub fun Badge(text: String, tone: BadgeTone) -> VNode {
+	Span("lui-badge lui-tone-" + tone.ToString(), text)
+}
+
+pub fun Tag(text: String, tone: BadgeTone, removable: Bool) -> VNode {
+	let children: List[VNode] = [Span("lui-tag-label", text)]
+	if removable {
+		children.Push(El(
+			"button",
+			[
+				ClassAttr("lui-tag-close"),
+				NewAttr("type", "button"),
+				AriaAttr("label", "Remove " + text),
+			],
+			[Txt("x")],
+		))
+	}
+	Div("lui-tag lui-tone-" + tone.ToString(), children)
+}
+
+// --- Input / Select / Form Validation ---
+
+pub enum InputKind {
+	Text
+	Password
+	Email
+	Number
+	Search
+	Url
+}
+
+def InputKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Text => "text"
+			.Password => "password"
+			.Email => "email"
+			.Number => "number"
+			.Search => "search"
+			.Url => "url"
+		}
+	}
+}
+
+pub struct InputProps {
+	pub id: String
+	pub name: String
+	pub kind: InputKind
+	pub value: String
+	pub placeholder: String
+	pub required: Bool
+	pub disabled: Bool
+	pub invalid: Bool
+	pub describedBy: String
+}
+
+pub fun Input(props: InputProps) -> VNode {
+	let attrs: List[Attr] = [
+		ClassAttr(if props.invalid {
+			"lui-input lui-input-invalid"
+		} else {
+			"lui-input"
+		}),
+		NewAttr("type", props.kind.ToString()),
+	]
+	if props.id.Len() > 0 {
+		attrs.Push(IdAttr(props.id))
+	}
+	if props.name.Len() > 0 {
+		attrs.Push(NewAttr("name", props.name))
+	}
+	if props.placeholder.Len() > 0 {
+		attrs.Push(NewAttr("placeholder", props.placeholder))
+	}
+	if props.value.Len() > 0 {
+		attrs.Push(NewAttr("value", props.value))
+	}
+	if props.required {
+		attrs.Push(BoolAttr("required"))
+	}
+	if props.disabled {
+		attrs.Push(BoolAttr("disabled"))
+	}
+	if props.invalid {
+		attrs.Push(AriaAttr("invalid", "true"))
+	}
+	if props.describedBy.Len() > 0 {
+		attrs.Push(AriaAttr("describedby", props.describedBy))
+	}
+	VoidEl("input", attrs)
+}
+
+pub struct SelectOption {
+	pub value: String
+	pub label: String
+	pub disabled: Bool
+}
+
+pub struct SelectProps {
+	pub id: String
+	pub name: String
+	pub options: List[SelectOption]
+	pub selected: String
+	pub disabled: Bool
+	pub invalid: Bool
+	pub ariaLabel: String
+}
+
+pub fun Select(props: SelectProps) -> VNode {
+	let attrs: List[Attr] = [
+		ClassAttr(if props.invalid {
+			"lui-select lui-input-invalid"
+		} else {
+			"lui-select"
+		}),
+	]
+	if props.id.Len() > 0 {
+		attrs.Push(IdAttr(props.id))
+	}
+	if props.name.Len() > 0 {
+		attrs.Push(NewAttr("name", props.name))
+	}
+	if props.ariaLabel.Len() > 0 {
+		attrs.Push(AriaAttr("label", props.ariaLabel))
+	}
+	if props.disabled {
+		attrs.Push(BoolAttr("disabled"))
+	}
+	if props.invalid {
+		attrs.Push(AriaAttr("invalid", "true"))
+	}
+	let children: List[VNode] = []
+	var i: I64 = 0
+	for i < props.options.Len() {
+		let opt = props.options[i]
+		let oAttrs: List[Attr] = [NewAttr("value", opt.value)]
+		if opt.value == props.selected {
+			oAttrs.Push(BoolAttr("selected"))
+		}
+		if opt.disabled {
+			oAttrs.Push(BoolAttr("disabled"))
+		}
+		children.Push(El("option", oAttrs, [Txt(opt.label)]))
+		i += 1
+	}
+	El("select", attrs, children)
+}
+
+/// Declarative validation rules for a form field.
+pub struct FieldRule {
+	pub required: Bool
+	pub minLen: I64
+	pub maxLen: I64
+	pub isEmail: Bool
+}
+
+pub struct FormFieldSpec {
+	pub id: String
+	pub name: String
+	pub label: String
+	pub kind: InputKind
+	pub placeholder: String
+	pub rule: FieldRule
+}
+
+pub struct FieldError {
+	pub fieldName: String
+	pub message: String
+}
+
+pub struct FormResult {
+	pub valid: Bool
+	pub errors: List[FieldError]
+}
+
+/// Validates a single form field value against `spec.rule`.
+pub fun ValidateField(spec: FormFieldSpec, value: String) -> ?FieldError {
+	let n = value.Len()
+	if spec.rule.required && n == 0 {
+		return .Some(FieldError{ fieldName: spec.name; message: spec.label + " is required" })
+	}
+	if n == 0 {
+		return .None
+	}
+	if spec.rule.minLen > 0 && n < spec.rule.minLen {
+		return .Some(FieldError{
+			fieldName: spec.name
+			message: spec.label + " must be at least " + spec.rule.minLen.ToString() + " bytes"
+		})
+	}
+	if spec.rule.maxLen > 0 && n > spec.rule.maxLen {
+		return .Some(FieldError{
+			fieldName: spec.name
+			message: spec.label + " must be at most " + spec.rule.maxLen.ToString() + " bytes"
+		})
+	}
+	if spec.rule.isEmail {
+		let ok = value.Contains("@") && value.Contains(".") && !value.Contains(" ") && !value.StartsWith("@")
+		if !ok {
+			return .Some(FieldError{
+				fieldName: spec.name
+				message: spec.label + " must be a valid email address"
+			})
+		}
+	}
+	.None
+}
+
+/// Validates a list of form fields against parallel `values`.
+pub fun ValidateForm(specs: List[FormFieldSpec], values: List[String]) -> FormResult {
+	let errors: List[FieldError] = []
+	var i: I64 = 0
+	for i < specs.Len() {
+		let val = if i < values.Len() { values[i] } else { "" }
+		if let .Some(err) = ValidateField(specs[i], val) {
+			errors.Push(err)
+		}
+		i += 1
+	}
+	FormResult{ valid: errors.Len() == 0; errors: errors }
+}
+
+/// Renders a labeled form field with inline accessible error message.
+pub fun FormField(spec: FormFieldSpec, value: String, errorMsg: String) -> VNode {
+	let hasErr = errorMsg.Len() > 0
+	let errId = if spec.id.Len() > 0 {
+		spec.id + "-err"
+	} else {
+		spec.name + "-err"
+	}
+	let children: List[VNode] = [
+		El("label", [ClassAttr("lui-label"), NewAttr("for", spec.id)], [
+			Txt(spec.label),
+			if spec.rule.required {
+				Span("lui-required", " *")
+			} else {
+				.Empty
+			},
+		]),
+		Input(InputProps{
+			id: spec.id
+			name: spec.name
+			kind: spec.kind
+			value: value
+			placeholder: spec.placeholder
+			required: spec.rule.required
+			disabled: false
+			invalid: hasErr
+			describedBy: if hasErr { errId } else { "" }
+		}),
+	]
+	if hasErr {
+		children.Push(El("p", [IdAttr(errId), ClassAttr("lui-field-error"), RoleAttr("alert")], [Txt(errorMsg)]))
+	}
+	Div("lui-form-field", children)
+}
+
+// --- Tabs ---
+
+pub struct TabItem {
+	pub id: String
+	pub label: String
+	pub panel: VNode
+	pub disabled: Bool
+}
+
+pub fun Tabs(items: List[TabItem], activeId: String, ariaLabel: String) -> VNode {
+	let tabButtons: List[VNode] = []
+	var activePanel: VNode = .Empty
+	var i: I64 = 0
+	for i < items.Len() {
+		let item = items[i]
+		let active = item.id == activeId
+		let attrs: List[Attr] = [
+			ClassAttr(if active {
+				"lui-tab lui-tab-active"
+			} else {
+				"lui-tab"
+			}),
+			RoleAttr("tab"),
+			NewAttr("type", "button"),
+			IdAttr("tab-" + item.id),
+			AriaAttr("selected", if active { "true" } else { "false" }),
+			AriaAttr("controls", "panel-" + item.id),
+		]
+		if item.disabled {
+			attrs.Push(BoolAttr("disabled"))
+		}
+		tabButtons.Push(El("button", attrs, [Txt(item.label)]))
+		if active {
+			activePanel = El(
+				"div",
+				[
+					ClassAttr("lui-tabpanel"),
+					RoleAttr("tabpanel"),
+					IdAttr("panel-" + item.id),
+					AriaAttr("labelledby", "tab-" + item.id),
+				],
+				[item.panel],
+			)
+		}
+		i += 1
+	}
+	let listAttrs: List[Attr] = [ClassAttr("lui-tablist"), RoleAttr("tablist")]
+	if ariaLabel.Len() > 0 {
+		listAttrs.Push(AriaAttr("label", ariaLabel))
+	}
+	Div("lui-tabs", [El("div", listAttrs, tabButtons), activePanel])
+}
+
+// --- Drawer / Modal / Toast ---
+
+pub fun Drawer(id: String, title: String, open: Bool, body: VNode, footer: VNode) -> VNode {
+	if !open {
+		return .Empty
+	}
+	let titleId = id + "-title"
+	El(
+		"div",
+		[
+			IdAttr(id), ClassAttr("lui-drawer"), RoleAttr("dialog"), AriaAttr("modal", "true"),
+			AriaAttr("labelledby", titleId),
+		],
+		[
+			Div("lui-drawer-header", [El("h2", [IdAttr(titleId), ClassAttr("lui-drawer-title")], [Txt(title)])]),
+			Div("lui-drawer-body", [body]),
+			Div("lui-drawer-footer", [footer]),
+		],
+	)
+}
+
+pub fun Modal(id: String, title: String, open: Bool, body: VNode, footer: VNode) -> VNode {
+	if !open {
+		return .Empty
+	}
+	let titleId = id + "-title"
+	Div("lui-modal-backdrop", [
+		El(
+			"div",
+			[
+				IdAttr(id), ClassAttr("lui-modal"), RoleAttr("dialog"), AriaAttr("modal", "true"),
+				AriaAttr("labelledby", titleId),
+			],
+			[
+				Div("lui-modal-header", [El("h2", [IdAttr(titleId), ClassAttr("lui-modal-title")], [Txt(title)])]),
+				Div("lui-modal-body", [body]),
+				Div("lui-modal-footer", [footer]),
+			],
+		),
+	])
+}
+
+pub fun Toast(id: String, tone: BadgeTone, title: String, message: String, dismissible: Bool) -> VNode {
+	let role = match tone {
+		.Danger => "alert"
+		.Warning => "alert"
+		_ => "status"
+	}
+	let headerChildren: List[VNode] = [Span("lui-toast-title", title)]
+	if dismissible {
+		headerChildren.Push(El(
+			"button",
+			[
+				ClassAttr("lui-toast-close"),
+				NewAttr("type", "button"),
+				AriaAttr("label", "Dismiss notification"),
+			],
+			[Txt("x")],
+		))
+	}
+	El(
+		"div",
+		[IdAttr(id), ClassAttr("lui-toast lui-tone-" + tone.ToString()), RoleAttr(role)],
+		[Div("lui-toast-header", headerChildren), P("lui-toast-message", message)],
+	)
+}
+
+// --- MetricCard ---
+
+pub enum MetricTrend {
+	Up
+	Down
+	Flat
+}
+
+def MetricTrend: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Up => "up"
+			.Down => "down"
+			.Flat => "flat"
+		}
+	}
+}
+
+pub struct MetricCardProps {
+	pub label: String
+	pub value: String
+	pub unit: String
+	pub delta: String
+	pub trend: MetricTrend
+	pub statusLabel: String
+	pub statusTone: BadgeTone
+}
+
+/// Renders a dashboard KPI card with trend indicator and status badge.
+pub fun MetricCard(props: MetricCardProps) -> VNode {
+	let topChildren: List[VNode] = [Span("lui-metric-label", props.label)]
+	if props.statusLabel.Len() > 0 {
+		topChildren.Push(Badge(props.statusLabel, props.statusTone))
+	}
+	let valChildren: List[VNode] = [Span("lui-metric-value", props.value)]
+	if props.unit.Len() > 0 {
+		valChildren.Push(Span("lui-metric-unit", props.unit))
+	}
+	let children: List[VNode] = [
+		Div("lui-metric-top", topChildren),
+		Div("lui-metric-main", valChildren),
+	]
+	if props.delta.Len() > 0 {
+		children.Push(Span("lui-metric-delta lui-trend-" + props.trend.ToString(), props.delta))
+	}
+	El("article", [ClassAttr("lui-card lui-metric-card")], children)
+}

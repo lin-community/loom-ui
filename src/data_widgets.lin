@@ -1,0 +1,711 @@
+//! Heavyweight data and operations widgets: `DataTable`, `TreeView`, `TerminalView`, and `AppShell`.
+
+// --- DataTable ---
+
+pub enum SortDir {
+	None
+	Asc
+	Desc
+}
+
+def SortDir: Eq, ToString {
+	pub fun Eq(self, other: SortDir) -> Bool {
+		match self {
+			.None => match other {
+				.None => true
+				_ => false
+			}
+			.Asc => match other {
+				.Asc => true
+				_ => false
+			}
+			.Desc => match other {
+				.Desc => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.None => "none"
+			.Asc => "ascending"
+			.Desc => "descending"
+		}
+	}
+}
+
+pub enum ColumnAlign {
+	Left
+	Center
+	Right
+}
+
+def ColumnAlign: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Left => "left"
+			.Center => "center"
+			.Right => "right"
+		}
+	}
+}
+
+pub struct TableColumn {
+	pub key: String
+	pub label: String
+	pub align: ColumnAlign
+	pub sortable: Bool
+}
+
+pub struct TableRow {
+	pub id: String
+	pub cells: List[String]
+}
+
+pub struct DataTableProps {
+	pub id: String
+	pub caption: String
+	pub columns: List[TableColumn]
+	pub rows: List[TableRow]
+	pub sortCol: I64
+	pub sortDir: SortDir
+	pub page: I64
+	pub pageSize: I64
+	pub emptyText: String
+}
+
+fun CompareStrings(a: String, b: String) -> I64 {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let minLen = if ab.Len() < bb.Len() {
+		ab.Len()
+	} else {
+		bb.Len()
+	}
+	var i: I64 = 0
+	for i < minLen {
+		let x = ab[i] as I64
+		let y = bb[i] as I64
+		if x != y {
+			return x - y
+		}
+		i += 1
+	}
+	ab.Len() - bb.Len()
+}
+
+fun RowCell(row: TableRow, colIdx: I64) -> String {
+	if colIdx >= 0 && colIdx < row.cells.Len() {
+		row.cells[colIdx]
+	} else {
+		""
+	}
+}
+
+/// Returns a stably sorted copy of `rows` by `colIdx` in `dir` order.
+pub fun SortTableRows(rows: List[TableRow], colIdx: I64, dir: SortDir) -> List[TableRow] {
+	let n = rows.Len()
+	let out = List[TableRow].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(rows[i])
+		i += 1
+	}
+	if dir == .None || colIdx < 0 || n <= 1 {
+		return out
+	}
+	// Stable insertion sort (deterministic, zero extra heap allocation).
+	i = 1
+	for i < n {
+		let keyRow = out[i]
+		let keyVal = RowCell(keyRow, colIdx)
+		var j = i - 1
+		for j >= 0 {
+			let cmp = CompareStrings(RowCell(out[j], colIdx), keyVal)
+			let swap = if dir == .Asc { cmp > 0 } else { cmp < 0 }
+			if !swap {
+				break
+			}
+			out[j + 1] = out[j]
+			j -= 1
+		}
+		out[j + 1] = keyRow
+		i += 1
+	}
+	out
+}
+
+/// Returns the requested 1-indexed page slice of `rows` (clamping bounds safely).
+pub fun PaginateTableRows(rows: List[TableRow], page: I64, pageSize: I64) -> List[TableRow] {
+	let total = rows.Len()
+	if total == 0 {
+		return []
+	}
+	let effSize = if pageSize < 1 { total } else { pageSize }
+	let totalPages = (total - 1) / effSize + 1
+	let effPage = if page < 1 {
+		1
+	} else if page > totalPages {
+		totalPages
+	} else {
+		page
+	}
+	let start = (effPage - 1) * effSize
+	let rem = total - start
+	let count = if rem < effSize { rem } else { effSize }
+	let out = List[TableRow].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(rows[start + i])
+		i += 1
+	}
+	out
+}
+
+/// Renders a sortable, paginated `DataTable` directly to a `StringBuilder`
+/// to avoid building hundreds of intermediate `VNode` allocations on large tables.
+pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
+	let sorted = SortTableRows(props.rows, props.sortCol, props.sortDir)
+	let paged = PaginateTableRows(sorted, props.page, props.pageSize)
+	let total = sorted.Len()
+	let effSize = if props.pageSize < 1 {
+		if total > 0 { total } else { 1 }
+	} else {
+		props.pageSize
+	}
+	let totalPages = if total == 0 {
+		1
+	} else {
+		(total - 1) / effSize + 1
+	}
+	let effPage = if props.page < 1 {
+		1
+	} else if props.page > totalPages {
+		totalPages
+	} else {
+		props.page
+	}
+
+	sb.Append(#"<div class="lui-table-wrap""#)
+	if props.id.Len() > 0 {
+		sb.Append(" id=\"")
+		EscapeHtmlInto(var sb, props.id)
+		sb.AppendByte('"' as U8)
+	}
+	sb.Append(#"><table class="lui-table">"#)
+	if props.caption.Len() > 0 {
+		sb.Append("<caption>")
+		EscapeHtmlInto(var sb, props.caption)
+		sb.Append("</caption>")
+	}
+
+	sb.Append("<thead><tr>")
+	var ci: I64 = 0
+	for ci < props.columns.Len() {
+		let col = props.columns[ci]
+		sb.Append(#"<th scope="col" class="lui-align-"#)
+		sb.Append(col.align.ToString())
+		sb.AppendByte('"' as U8)
+		if col.sortable {
+			let sortVal = if ci == props.sortCol {
+				props.sortDir.ToString()
+			} else {
+				"none"
+			}
+			sb.Append(" aria-sort=\"")
+			sb.Append(sortVal)
+			sb.AppendByte('"' as U8)
+		}
+		sb.Append(" data-col=\"")
+		EscapeHtmlInto(var sb, col.key)
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, col.label)
+		sb.Append("</th>")
+		ci += 1
+	}
+	sb.Append("</tr></thead><tbody>")
+
+	if paged.Len() == 0 {
+		let colSpan = if props.columns.Len() > 0 {
+			props.columns.Len()
+		} else {
+			1
+		}
+		sb.Append(#"<tr class="lui-table-empty"><td colspan=""#)
+		sb.AppendI64(colSpan)
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, if props.emptyText.Len() > 0 {
+			props.emptyText
+		} else {
+			"No data"
+		})
+		sb.Append("</td></tr>")
+	} else {
+		var ri: I64 = 0
+		for ri < paged.Len() {
+			let row = paged[ri]
+			sb.Append("<tr data-row-id=\"")
+			EscapeHtmlInto(var sb, row.id)
+			sb.Append("\">")
+			ci = 0
+			for ci < props.columns.Len() {
+				let col = props.columns[ci]
+				sb.Append("<td class=\"lui-align-")
+				sb.Append(col.align.ToString())
+				sb.Append("\">")
+				EscapeHtmlInto(var sb, RowCell(row, ci))
+				sb.Append("</td>")
+				ci += 1
+			}
+			sb.Append("</tr>")
+			ri += 1
+		}
+	}
+
+	sb.Append(#"</tbody></table><div class="lui-table-pager" data-page=""#)
+	sb.AppendI64(effPage)
+	sb.Append(#"" data-total-pages=""#)
+	sb.AppendI64(totalPages)
+	sb.Append("\">Page ")
+	sb.AppendI64(effPage)
+	sb.Append(" / ")
+	sb.AppendI64(totalPages)
+	sb.Append(" (")
+	sb.AppendI64(total)
+	sb.Append(" rows)</div></div>")
+}
+
+/// Renders a sortable, paginated `DataTable` directly into an HTML string.
+pub fun RenderDataTable(props: DataTableProps) -> String {
+	let estCap = 256 + props.rows.Len() * (props.columns.Len() * 40 + 32)
+	var sb = StringBuilder.WithCapacity(if estCap > 65536 { 65536 } else { estCap })
+	RenderDataTableInto(props, var sb)
+	sb.Build()
+}
+
+/// Constructs a `VNode` representation of `DataTable`.
+pub fun DataTable(props: DataTableProps) -> VNode {
+	let sorted = SortTableRows(props.rows, props.sortCol, props.sortDir)
+	let paged = PaginateTableRows(sorted, props.page, props.pageSize)
+	let ths: List[VNode] = []
+	var ci: I64 = 0
+	for ci < props.columns.Len() {
+		let col = props.columns[ci]
+		let thAttrs: List[Attr] = [
+			NewAttr("scope", "col"),
+			ClassAttr("lui-align-" + col.align.ToString()),
+			DataAttr("col", col.key),
+		]
+		if col.sortable {
+			let sortVal = if ci == props.sortCol {
+				props.sortDir.ToString()
+			} else {
+				"none"
+			}
+			thAttrs.Push(AriaAttr("sort", sortVal))
+		}
+		ths.Push(El("th", thAttrs, [Txt(col.label)]))
+		ci += 1
+	}
+
+	let trs: List[VNode] = []
+	if paged.Len() == 0 {
+		let colSpan = if props.columns.Len() > 0 {
+			props.columns.Len()
+		} else {
+			1
+		}
+		trs.Push(El("tr", [ClassAttr("lui-table-empty")], [
+			El("td", [NewAttr("colspan", colSpan.ToString())], [
+				Txt(if props.emptyText.Len() > 0 {
+					props.emptyText
+				} else {
+					"No data"
+				}),
+			]),
+		]))
+	} else {
+		var ri: I64 = 0
+		for ri < paged.Len() {
+			let row = paged[ri]
+			let tds: List[VNode] = []
+			ci = 0
+			for ci < props.columns.Len() {
+				tds.Push(El("td", [ClassAttr("lui-align-" + props.columns[ci].align.ToString())], [Txt(RowCell(row, ci))]))
+				ci += 1
+			}
+			trs.Push(El("tr", [DataAttr("row-id", row.id)], tds))
+			ri += 1
+		}
+	}
+
+	let tableChildren: List[VNode] = []
+	if props.caption.Len() > 0 {
+		tableChildren.Push(El("caption", [], [Txt(props.caption)]))
+	}
+	tableChildren.Push(El("thead", [], [El("tr", [], ths)]))
+	tableChildren.Push(El("tbody", [], trs))
+
+	let wrapAttrs: List[Attr] = [ClassAttr("lui-table-wrap")]
+	if props.id.Len() > 0 {
+		wrapAttrs.Push(IdAttr(props.id))
+	}
+	El("div", wrapAttrs, [El("table", [ClassAttr("lui-table")], tableChildren)])
+}
+
+// --- TreeView ---
+
+pub const DEFAULT_TREE_MAX_DEPTH: I64 = 32
+pub const HARD_TREE_MAX_DEPTH: I64 = 64
+
+pub struct TreeNode {
+	pub id: String
+	pub label: String
+	pub badge: String
+	pub href: String
+	pub expanded: Bool
+	pub selected: Bool
+	pub children: List[TreeNode]
+}
+
+pub struct TreeViewProps {
+	pub id: String
+	pub roots: List[TreeNode]
+	pub maxDepth: I64
+	pub ariaLabel: String
+}
+
+fun EffectiveTreeMaxDepth(requested: I64) -> I64 {
+	if requested < 1 {
+		DEFAULT_TREE_MAX_DEPTH
+	} else if requested > HARD_TREE_MAX_DEPTH {
+		HARD_TREE_MAX_DEPTH
+	} else {
+		requested
+	}
+}
+
+fun RenderTreeNodeInto(node: TreeNode, depth: I64, maxDepth: I64, var sb: StringBuilder) {
+	if depth >= maxDepth {
+		sb.Append(#"<li role="treeitem" class="lui-tree-truncated" data-depth-limit="true">...</li>"#)
+		return
+	}
+	let hasChildren = node.children.Len() > 0
+	sb.Append(#"<li role="treeitem" class="lui-tree-item"#)
+	if node.selected {
+		sb.Append(" lui-tree-selected")
+	}
+	sb.Append(#"" data-node-id=""#)
+	EscapeHtmlInto(var sb, node.id)
+	sb.Append(#"" aria-selected=""#)
+	sb.Append(if node.selected { "true" } else { "false" })
+	sb.AppendByte('"' as U8)
+	if hasChildren {
+		sb.Append(" aria-expanded=\"")
+		sb.Append(if node.expanded { "true" } else { "false" })
+		sb.AppendByte('"' as U8)
+	}
+	sb.Append(#"><div class="lui-tree-row">"#)
+	if node.href.Len() > 0 && IsSafeUrl(node.href) {
+		sb.Append(#"<a class="lui-tree-link" href=""#)
+		EscapeHtmlInto(var sb, node.href)
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, node.label)
+		sb.Append("</a>")
+	} else {
+		sb.Append(#"<span class="lui-tree-label">"#)
+		EscapeHtmlInto(var sb, node.label)
+		sb.Append("</span>")
+	}
+	if node.badge.Len() > 0 {
+		sb.Append(#"<span class="lui-badge lui-tone-neutral">"#)
+		EscapeHtmlInto(var sb, node.badge)
+		sb.Append("</span>")
+	}
+	sb.Append("</div>")
+	if hasChildren && node.expanded {
+		sb.Append(#"<ul role="group" class="lui-tree-group">"#)
+		var i: I64 = 0
+		for i < node.children.Len() {
+			RenderTreeNodeInto(node.children[i], depth + 1, maxDepth, var sb)
+			i += 1
+		}
+		sb.Append("</ul>")
+	}
+	sb.Append("</li>")
+}
+
+/// Renders a depth-bounded `TreeView` directly to `sb` (prevents nesting DoS bombs).
+pub fun RenderTreeViewInto(props: TreeViewProps, var sb: StringBuilder) {
+	let maxDepth = EffectiveTreeMaxDepth(props.maxDepth)
+	sb.Append(#"<ul role="tree" class="lui-tree""#)
+	if props.id.Len() > 0 {
+		sb.Append(" id=\"")
+		EscapeHtmlInto(var sb, props.id)
+		sb.AppendByte('"' as U8)
+	}
+	if props.ariaLabel.Len() > 0 {
+		sb.Append(" aria-label=\"")
+		EscapeHtmlInto(var sb, props.ariaLabel)
+		sb.AppendByte('"' as U8)
+	}
+	sb.AppendByte('>' as U8)
+	var i: I64 = 0
+	for i < props.roots.Len() {
+		RenderTreeNodeInto(props.roots[i], 0, maxDepth, var sb)
+		i += 1
+	}
+	sb.Append("</ul>")
+}
+
+/// Renders a depth-bounded `TreeView` directly into an HTML string.
+pub fun RenderTreeView(props: TreeViewProps) -> String {
+	var sb = StringBuilder.WithCapacity(512 + props.roots.Len() * 128)
+	RenderTreeViewInto(props, var sb)
+	sb.Build()
+}
+
+// --- TerminalView ---
+
+pub enum TerminalLineKind {
+	Output
+	Input
+	Error
+	System
+}
+
+def TerminalLineKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Output => "output"
+			.Input => "input"
+			.Error => "error"
+			.System => "system"
+		}
+	}
+}
+
+pub struct TerminalLine {
+	pub text: String
+	pub kind: TerminalLineKind
+}
+
+pub struct TerminalViewProps {
+	pub id: String
+	pub title: String
+	pub host: String
+	pub connected: Bool
+	pub lines: List[TerminalLine]
+	pub maxLines: I64
+}
+
+/// Renders a safe, HTML-escaped monospace terminal panel (suitable for WebSSH output).
+pub fun RenderTerminalViewInto(props: TerminalViewProps, var sb: StringBuilder) {
+	let total = props.lines.Len()
+	let capLines = if props.maxLines < 1 {
+		total
+	} else {
+		props.maxLines
+	}
+	let start = if total > capLines {
+		total - capLines
+	} else {
+		0
+	}
+
+	sb.Append(#"<section class="lui-terminal""#)
+	if props.id.Len() > 0 {
+		sb.Append(" id=\"")
+		EscapeHtmlInto(var sb, props.id)
+		sb.AppendByte('"' as U8)
+	}
+	sb.Append(#" aria-label="Terminal"><div class="lui-terminal-header"><span class="lui-terminal-title">"#)
+	EscapeHtmlInto(var sb, if props.title.Len() > 0 {
+		props.title
+	} else {
+		"Terminal"
+	})
+	sb.Append("</span>")
+	if props.host.Len() > 0 {
+		sb.Append(#"<span class="lui-terminal-host">"#)
+		EscapeHtmlInto(var sb, props.host)
+		sb.Append("</span>")
+	}
+	sb.Append("<span class=\"lui-badge ")
+	sb.Append(if props.connected {
+		"lui-tone-success\">Connected"
+	} else {
+		"lui-tone-danger\">Disconnected"
+	})
+	sb.Append(#"</span></div><pre class="lui-terminal-body" role="log"><code>"#)
+	var i = start
+	for i < total {
+		let line = props.lines[i]
+		sb.Append("<span class=\"lui-term-line lui-term-")
+		sb.Append(line.kind.ToString())
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, line.text)
+		sb.Append("\n</span>")
+		i += 1
+	}
+	sb.Append("</code></pre></section>")
+}
+
+/// Renders a safe monospace `TerminalView` directly into an HTML string.
+pub fun RenderTerminalView(props: TerminalViewProps) -> String {
+	var sb = StringBuilder.WithCapacity(512 + props.lines.Len() * 64)
+	RenderTerminalViewInto(props, var sb)
+	sb.Build()
+}
+
+// --- AppShell with RBAC navigation filtering ---
+
+pub struct NavItem {
+	pub id: String
+	pub label: String
+	pub href: String
+	pub badge: String
+	pub requiredRole: String
+	pub active: Bool
+}
+
+pub struct BreadcrumbItem {
+	pub label: String
+	pub href: String
+}
+
+pub struct AppShellProps {
+	pub appName: String
+	pub theme: ThemeMode
+	pub userRoles: List[String]
+	pub navItems: List[NavItem]
+	pub breadcrumbs: List[BreadcrumbItem]
+	pub headerActionsHtml: VNode
+	pub content: VNode
+	pub sidebarFooter: VNode
+}
+
+/// Returns `true` iff `userRoles` satisfies `requiredRole`.
+/// Empty `requiredRole` is public; `"*"` in `userRoles` acts as wildcard admin.
+pub fun HasRequiredRole(userRoles: List[String], requiredRole: String) -> Bool {
+	if requiredRole.Len() == 0 {
+		return true
+	}
+	var i: I64 = 0
+	for i < userRoles.Len() {
+		let r = userRoles[i]
+		if r == requiredRole || r == "*" {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Filters sidebar navigation entries by RBAC role requirements (fail-closed).
+pub fun FilterNavByRoles(items: List[NavItem], userRoles: List[String]) -> List[NavItem] {
+	let out: List[NavItem] = []
+	var i: I64 = 0
+	for i < items.Len() {
+		if HasRequiredRole(userRoles, items[i].requiredRole) {
+			out.Push(items[i])
+		}
+		i += 1
+	}
+	out
+}
+
+/// Renders the responsive `AppShell` dashboard layout directly to `sb`.
+pub fun RenderAppShellInto(props: AppShellProps, var sb: StringBuilder) {
+	let visibleNav = FilterNavByRoles(props.navItems, props.userRoles)
+	let nextTheme = match props.theme {
+		.Light => "dark"
+		.Dark => "light"
+	}
+
+	sb.Append(#"<div class="lui-shell" data-theme=""#)
+	sb.Append(props.theme.ToString())
+	sb.Append(#""><aside class="lui-sidebar"><div class="lui-brand">"#)
+	EscapeHtmlInto(var sb, props.appName)
+	sb.Append(#"</div><nav class="lui-nav" aria-label="Primary">"#)
+	var ni: I64 = 0
+	for ni < visibleNav.Len() {
+		let item = visibleNav[ni]
+		let safeHref = IsSafeUrl(item.href)
+		sb.Append("<a class=\"lui-nav-item")
+		if item.active {
+			sb.Append(" lui-nav-active")
+		}
+		sb.Append(#"" data-nav-id=""#)
+		EscapeHtmlInto(var sb, item.id)
+		sb.AppendByte('"' as U8)
+		if item.active {
+			sb.Append(#" aria-current="page""#)
+		}
+		if safeHref && item.href.Len() > 0 {
+			sb.Append(" href=\"")
+			EscapeHtmlInto(var sb, item.href)
+			sb.AppendByte('"' as U8)
+		}
+		sb.Append("><span>")
+		EscapeHtmlInto(var sb, item.label)
+		sb.Append("</span>")
+		if item.badge.Len() > 0 {
+			sb.Append(#"<span class="lui-badge lui-tone-accent">"#)
+			EscapeHtmlInto(var sb, item.badge)
+			sb.Append("</span>")
+		}
+		sb.Append("</a>")
+		ni += 1
+	}
+	sb.Append(#"</nav><div class="lui-sidebar-footer">"#)
+	RenderInto(props.sidebarFooter, var sb)
+	sb.Append(#"</div></aside><div class="lui-main-col"><header class="lui-topbar">"#)
+	sb.Append(#"<nav class="lui-breadcrumbs" aria-label="Breadcrumb"><ol>"#)
+	var bi: I64 = 0
+	for bi < props.breadcrumbs.Len() {
+		let bc = props.breadcrumbs[bi]
+		sb.Append("<li>")
+		if bc.href.Len() > 0 && IsSafeUrl(bc.href) && bi + 1 < props.breadcrumbs.Len() {
+			sb.Append("<a href=\"")
+			EscapeHtmlInto(var sb, bc.href)
+			sb.Append("\">")
+			EscapeHtmlInto(var sb, bc.label)
+			sb.Append("</a>")
+		} else {
+			let cur = if bi + 1 == props.breadcrumbs.Len() {
+				#" aria-current="page""#
+			} else {
+				""
+			}
+			sb.Append("<span")
+			sb.Append(cur)
+			sb.AppendByte('>' as U8)
+			EscapeHtmlInto(var sb, bc.label)
+			sb.Append("</span>")
+		}
+		sb.Append("</li>")
+		bi += 1
+	}
+	sb.Append(#"</ol></nav><div class="lui-topbar-actions">"#)
+	RenderInto(props.headerActionsHtml, var sb)
+	sb.Append(#"<button type="button" class="lui-btn lui-btn-ghost lui-btn-sm lui-theme-toggle" data-target-theme=""#)
+	sb.Append(nextTheme)
+	sb.Append(#"" aria-label="Toggle theme">"#)
+	sb.Append(if props.theme == .Light {
+		"Dark"
+	} else {
+		"Light"
+	})
+	sb.Append(#"</button></div></header><main class="lui-content">"#)
+	RenderInto(props.content, var sb)
+	sb.Append("</main></div></div>")
+}
+
+/// Renders the responsive `AppShell` dashboard layout directly into an HTML string.
+pub fun RenderAppShell(props: AppShellProps) -> String {
+	var sb = StringBuilder.WithCapacity(2048)
+	RenderAppShellInto(props, var sb)
+	sb.Build()
+}

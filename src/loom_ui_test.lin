@@ -1,0 +1,430 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestDualThemeCssAndSanitization(t: ^testing.Test) {
+	let lightCss = GenerateThemeCss(.Light)
+	let darkCss = GenerateThemeCss(.Dark)
+	let dualCss = GenerateDualThemeCss()
+	let baseCss = GenerateBaseStylesCss()
+
+	t.Assert(lightCss.Contains(#"data-theme="light""#))
+	t.Assert(lightCss.Contains("--lui-accent: #0891b2;"))
+	t.Assert(darkCss.Contains(#"data-theme="dark""#))
+	t.Assert(darkCss.Contains("--lui-accent: #22d3ee;"))
+	t.Assert(dualCss.Contains("prefers-color-scheme: dark"))
+	t.Assert(baseCss.Contains(".lui-shell"))
+
+	// CSS breakout injection attempt must be stripped.
+	let dirty = "red; } </style><script>alert(1)</script>\r\n"
+	let clean = SanitizeCssValue(dirty)
+	t.Assert(!clean.Contains(";"))
+	t.Assert(!clean.Contains("}"))
+	t.Assert(!clean.Contains("<"))
+	t.Assert(!clean.Contains(">"))
+	t.Assert(!clean.Contains("\n"))
+	t.Assert(!clean.Contains("\r"))
+}
+
+@Test
+fun TestXssEscapingUrlSchemeAndAttrHardening(t: ^testing.Test) {
+	// Text escaping.
+	let payload = #"<script>alert("xss" & '1')</script>"#
+	let escaped = EscapeHtml(payload)
+	t.Equal(escaped, "&lt;script&gt;alert(&quot;xss&quot; &amp; &#39;1&#39;)&lt;/script&gt;")
+	t.Equal(EscapeHtml("plain ascii 123"), "plain ascii 123")
+
+	// Dangerous URL schemes (including mixed case and control-character obfuscation).
+	t.Assert(!IsSafeUrl("javascript:alert(1)"))
+	t.Assert(!IsSafeUrl("JaVaScRiPt:alert(1)"))
+	t.Assert(!IsSafeUrl("  \t\njava\tscript:alert(1)"))
+	t.Assert(!IsSafeUrl("vbscript:msgbox(1)"))
+	t.Assert(!IsSafeUrl("VbScRiPt:foo"))
+	t.Assert(!IsSafeUrl("data:text/html,<script>alert(1)</script>"))
+	t.Assert(!IsSafeUrl("DATA:text/html;base64,PHNjcmlwdD4="))
+	t.Assert(!IsSafeUrl("file:///etc/passwd"))
+	t.Assert(!IsSafeUrl("//evil.example/phish"))
+	t.Equal(SanitizeUrl("JaVaScRiPt:alert(1)"), "")
+
+	// Safe URLs.
+	t.Assert(IsSafeUrl("https://lin-lang.org/docs"))
+	t.Assert(IsSafeUrl("http://127.0.0.1:8080/health"))
+	t.Assert(IsSafeUrl("mailto:ops@example.com"))
+	t.Assert(IsSafeUrl("tel:+1234567890"))
+	t.Assert(IsSafeUrl("/dashboard?tab=nodes#top"))
+	t.Assert(IsSafeUrl("./assets/app.css"))
+	t.Assert(IsSafeUrl("../parent"))
+	t.Assert(IsSafeUrl("#section"))
+
+	// VNode renderer strips event handlers, dangerous hrefs, invalid tags, and bad style.
+	let hostile = El(
+		"div onclick=evil",
+		[
+			NewAttr("onclick", "alert(1)"),
+			NewAttr("ONERROR", "alert(2)"),
+			NewAttr("href", "JaVaScRiPt:alert(3)"),
+			NewAttr("title", #"" onmouseover="alert(4)"#),
+			NewAttr("style", "background:url(javascript:alert(5))"),
+		],
+		[Txt("<img src=x onerror=alert(6)>")],
+	)
+	let html = Render(hostile)
+	t.Assert(!html.Contains("onclick"))
+	t.Assert(!html.Contains("ONERROR"))
+	t.Assert(!html.Contains("<img"))
+	t.Assert(!html.Contains("javascript:"))
+	t.Assert(!html.Contains("JaVaScRiPt:"))
+	t.Assert(!html.Contains("style="))
+	t.Assert(html.Contains("&quot; onmouseover=&quot;alert(4)"))
+	t.Assert(html.Contains("&lt;img src=x onerror=alert(6)&gt;"))
+	t.Assert(html.StartsWith("<div "))
+
+	// Deep VNode render guard stops stack exhaustion cleanly.
+	var deep: VNode = Txt("leaf")
+	var d: I64 = 0
+	for d < 160 {
+		deep = El("div", [], [deep])
+		d += 1
+	}
+	let deepHtml = Render(deep)
+	t.Assert(deepHtml.Contains("<!-- max-depth -->"))
+}
+
+@Test
+fun TestCoreComponentsAndFormValidation(t: ^testing.Test) {
+	// Button states.
+	let loadingBtn = Render(Button(ButtonProps{
+		id: "save-btn"
+		label: "Save <Now>"
+		variant: .Primary
+		size: .Sm
+		loading: true
+		disabled: false
+		btnType: "submit"
+		ariaLabel: "Save changes"
+		href: ""
+	}))
+	t.Assert(loadingBtn.Contains("lui-btn-primary"))
+	t.Assert(loadingBtn.Contains("lui-btn-sm"))
+	t.Assert(loadingBtn.Contains(#"aria-busy="true""#))
+	t.Assert(loadingBtn.Contains("disabled"))
+	t.Assert(loadingBtn.Contains("Save &lt;Now&gt;"))
+
+	// Link button rejects dangerous URL.
+	let badLink = Render(Button(ButtonProps{
+		id: ""
+		label: "Click"
+		variant: .Ghost
+		size: .Md
+		loading: false
+		disabled: false
+		btnType: "button"
+		ariaLabel: ""
+		href: "javascript:alert(1)"
+	}))
+	t.Assert(!badLink.Contains("javascript:"))
+	t.Assert(!badLink.Contains("href="))
+
+	// Badge / Tag / Select / Tabs / Drawer / Modal / Toast / MetricCard.
+	t.Assert(Render(Badge("Healthy", .Success)).Contains("lui-tone-success"))
+	t.Assert(Render(Tag("v0.22", .Accent, true)).Contains("lui-tag-close"))
+
+	let selHtml = Render(Select(SelectProps{
+		id: "region"
+		name: "region"
+		options: [
+			SelectOption{ value: "cn"; label: "China"; disabled: false },
+			SelectOption{ value: "us"; label: "US"; disabled: true },
+		]
+		selected: "cn"
+		disabled: false
+		invalid: false
+		ariaLabel: "Region"
+	}))
+	t.Assert(selHtml.Contains("selected"))
+	t.Assert(selHtml.Contains("disabled"))
+
+	let tabsHtml = Render(Tabs(
+		[
+			TabItem{
+				id: "a"
+				label: "Overview"
+				panel: Txt("panel-a")
+				disabled: false
+			},
+			TabItem{
+				id: "b"
+				label: "Logs"
+				panel: Txt("panel-b")
+				disabled: false
+			},
+		],
+		"b",
+		"Sections",
+	))
+	t.Assert(tabsHtml.Contains("panel-b"))
+	t.Assert(!tabsHtml.Contains(">panel-a<"))
+	t.Assert(tabsHtml.Contains(#"aria-selected="true""#))
+
+	t.Equal(Render(Drawer("d1", "Details", false, Txt("hidden"), .Empty)), "")
+	t.Assert(Render(Drawer("d1", "Details", true, Txt("body"), .Empty)).Contains(#"aria-modal="true""#))
+	t.Equal(Render(Modal("m1", "Confirm", false, Txt("hidden"), .Empty)), "")
+	t.Assert(Render(Modal("m1", "Confirm", true, Txt("sure?"), .Empty)).Contains(#"role="dialog""#))
+	t.Assert(Render(Toast("t1", .Danger, "Error", "<boom>", true)).Contains(#"role="alert""#))
+	t.Assert(Render(Toast("t1", .Danger, "Error", "<boom>", true)).Contains("&lt;boom&gt;"))
+
+	let metricHtml = Render(MetricCard(MetricCardProps{
+		label: "Throughput"
+		value: "10.48"
+		unit: "GB/s"
+		delta: "+12%"
+		trend: .Up
+		statusLabel: "OK"
+		statusTone: .Success
+	}))
+	t.Assert(metricHtml.Contains("10.48"))
+	t.Assert(metricHtml.Contains("lui-trend-up"))
+
+	// Form validation boundaries.
+	let specs: List[FormFieldSpec] = [
+		FormFieldSpec{
+			id: "email"
+			name: "email"
+			label: "Email"
+			kind: .Email
+			placeholder: "you@example.com"
+			rule: FieldRule{
+				required: true
+				minLen: 5
+				maxLen: 64
+				isEmail: true
+			}
+		},
+		FormFieldSpec{
+			id: "bio"
+			name: "bio"
+			label: "Bio"
+			kind: .Text
+			placeholder: ""
+			rule: FieldRule{
+				required: false
+				minLen: 3
+				maxLen: 10
+				isEmail: false
+			}
+		},
+	]
+	let okRes = ValidateForm(specs, ["dev@lin-lang.org", "hello"])
+	t.Assert(okRes.valid)
+	t.Equal(okRes.errors.Len(), 0)
+
+	let badRes = ValidateForm(specs, ["not-an-email", "this string is way too long"])
+	t.Assert(!badRes.valid)
+	t.Equal(badRes.errors.Len(), 2)
+
+	let reqFail = ValidateForm(specs, ["", ""])
+	t.Assert(!reqFail.valid)
+	t.Equal(reqFail.errors.Len(), 1)
+
+	let fieldHtml = Render(FormField(specs[0], #""bad""#, "<err>"))
+	t.Assert(fieldHtml.Contains(#"aria-invalid="true""#))
+	t.Assert(fieldHtml.Contains("&lt;err&gt;"))
+	t.Assert(fieldHtml.Contains("&quot;bad&quot;"))
+}
+
+@Test
+fun TestDataTableSortPaginateAndEmpty(t: ^testing.Test) {
+	let cols: List[TableColumn] = [
+		TableColumn{
+			key: "name"
+			label: "Name"
+			align: .Left
+			sortable: true
+		},
+		TableColumn{
+			key: "role"
+			label: "Role"
+			align: .Center
+			sortable: true
+		},
+	]
+	let rows: List[TableRow] = [
+		TableRow{ id: "r1"; cells: ["charlie", "ops"] },
+		TableRow{ id: "r2"; cells: ["alpha<script>", "admin"] },
+		TableRow{ id: "r3"; cells: ["bravo", "viewer"] },
+	]
+	let html = RenderDataTable(DataTableProps{
+		id: "users"
+		caption: "Cluster Users"
+		columns: cols
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 2
+		emptyText: "Empty"
+	})
+	t.Assert(html.Contains(#"aria-sort="ascending""#))
+	t.Assert(html.Contains("alpha&lt;script&gt;"))
+	t.Assert(html.Contains("bravo"))
+	t.Assert(!html.Contains("charlie"))
+	t.Assert(html.Contains("Page 1 / 2 (3 rows)"))
+
+	// Out-of-range page clamps safely to last page.
+	let lastPage = RenderDataTable(DataTableProps{
+		id: "users"
+		caption: ""
+		columns: cols
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 999
+		pageSize: 2
+		emptyText: "Empty"
+	})
+	t.Assert(lastPage.Contains("charlie"))
+	t.Assert(lastPage.Contains("Page 2 / 2"))
+
+	// Empty state.
+	let emptyHtml = RenderDataTable(DataTableProps{
+		id: "empty"
+		caption: ""
+		columns: cols
+		rows: []
+		sortCol: 0
+		sortDir: .None
+		page: 1
+		pageSize: 10
+		emptyText: "No nodes found"
+	})
+	t.Assert(emptyHtml.Contains("No nodes found"))
+
+	// VNode builder parity sanity.
+	let vnodeHtml = Render(DataTable(DataTableProps{
+		id: "vusers"
+		caption: "Users"
+		columns: cols
+		rows: rows
+		sortCol: 0
+		sortDir: .Desc
+		page: 1
+		pageSize: 10
+		emptyText: "Empty"
+	}))
+	t.Assert(vnodeHtml.Contains(#"aria-sort="descending""#))
+}
+
+@Test
+fun TestTreeViewDepthLimitAndTerminalEscape(t: ^testing.Test) {
+	// Build a 100-level deep tree and confirm HARD_TREE_MAX_DEPTH truncates it safely.
+	var node = TreeNode{
+		id: "leaf"
+		label: "leaf"
+		badge: ""
+		href: ""
+		expanded: true
+		selected: false
+		children: []
+	}
+	var i: I64 = 0
+	for i < 100 {
+		node = TreeNode{
+			id: "n-" + i.ToString()
+			label: "node-" + i.ToString()
+			badge: ""
+			href: "javascript:alert(1)"
+			expanded: true
+			selected: false
+			children: [node]
+		}
+		i += 1
+	}
+	let treeHtml = RenderTreeView(TreeViewProps{
+		id: "deep-tree"
+		roots: [node]
+		maxDepth: 500 // exceeds hard cap; clamped to 64
+		ariaLabel: "File tree"
+	})
+	t.Assert(treeHtml.Contains(#"data-depth-limit="true""#))
+	t.Assert(!treeHtml.Contains("javascript:"))
+
+	// TerminalView strictly escapes SSH output and enforces maxLines.
+	let termHtml = RenderTerminalView(TerminalViewProps{
+		id: "ssh-1"
+		title: "WebSSH"
+		host: "prod-01"
+		connected: true
+		lines: [
+			TerminalLine{ text: "old line 1"; kind: .Output },
+			TerminalLine{ text: "old line 2"; kind: .Output },
+			TerminalLine{ text: "<script>alert('ssh')</script>"; kind: .Error },
+		]
+		maxLines: 2
+	})
+	t.Assert(!termHtml.Contains("old line 1"))
+	t.Assert(termHtml.Contains("old line 2"))
+	t.Assert(termHtml.Contains("&lt;script&gt;alert(&#39;ssh&#39;)&lt;/script&gt;"))
+	t.Assert(termHtml.Contains("Connected"))
+}
+
+@Test
+fun TestAppShellRbacFiltering(t: ^testing.Test) {
+	let nav: List[NavItem] = [
+		NavItem{
+			id: "dash"
+			label: "Dashboard"
+			href: "/"
+			badge: ""
+			requiredRole: ""
+			active: true
+		},
+		NavItem{
+			id: "ops"
+			label: "Ops"
+			href: "/ops"
+			badge: "3"
+			requiredRole: "operator"
+			active: false
+		},
+		NavItem{
+			id: "kms"
+			label: "KMS"
+			href: "/kms"
+			badge: ""
+			requiredRole: "admin"
+			active: false
+		},
+		NavItem{
+			id: "evil"
+			label: "Evil"
+			href: "javascript:alert(1)"
+			badge: ""
+			requiredRole: ""
+			active: false
+		},
+	]
+	let viewerHtml = RenderAppShell(AppShellProps{
+		appName: "lin-cloud"
+		theme: .Dark
+		userRoles: ["viewer"]
+		navItems: nav
+		breadcrumbs: [
+			BreadcrumbItem{ label: "Home"; href: "/" },
+			BreadcrumbItem{ label: "Cluster"; href: "/cluster" },
+		]
+		headerActionsHtml: Badge("v0.22", .Accent)
+		content: Div("panel", [Txt("Welcome")])
+		sidebarFooter: Span("muted", "Signed in")
+	})
+	t.Assert(viewerHtml.Contains(#"data-theme="dark""#))
+	t.Assert(viewerHtml.Contains("Dashboard"))
+	t.Assert(!viewerHtml.Contains(#"data-nav-id="ops""#))
+	t.Assert(!viewerHtml.Contains(#"data-nav-id="kms""#))
+	t.Assert(!viewerHtml.Contains("javascript:"))
+	t.Assert(viewerHtml.Contains(#"data-target-theme="light""#))
+
+	// Wildcard admin sees every authorized route.
+	let filtered = FilterNavByRoles(nav, ["*"])
+	t.Equal(filtered.Len(), 4)
+}

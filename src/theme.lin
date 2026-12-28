@@ -1,0 +1,227 @@
+//! Lin Cyan Editorial dual-theme design tokens and CSS custom properties generator.
+
+/// Supported color themes for `loom-ui`.
+pub enum ThemeMode {
+	Light
+	Dark
+}
+
+def ThemeMode: Eq, ToString {
+	pub fun Eq(self, other: ThemeMode) -> Bool {
+		match self {
+			.Light => match other {
+				.Light => true
+				.Dark => false
+			}
+			.Dark => match other {
+				.Dark => true
+				.Light => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Light => "light"
+			.Dark => "dark"
+		}
+	}
+}
+
+/// Complete semantic token set for the Lin Cyan Editorial design system.
+pub struct ThemeTokens {
+	pub mode: ThemeMode
+	pub bg: String
+	pub surface: String
+	pub surfaceAlt: String
+	pub border: String
+	pub text: String
+	pub textMuted: String
+	pub accent: String
+	pub accentHover: String
+	pub accentText: String
+	pub success: String
+	pub warning: String
+	pub danger: String
+	pub info: String
+	pub focusRing: String
+	pub fontSans: String
+	pub fontMono: String
+	pub radiusSm: String
+	pub radiusMd: String
+	pub radiusLg: String
+	pub spaceUnit: String
+	pub shadowSm: String
+	pub shadowMd: String
+}
+
+/// Returns the default Lin Cyan Editorial token set for `mode`.
+pub fun DefaultThemeTokens(mode: ThemeMode) -> ThemeTokens {
+	match mode {
+		.Light => ThemeTokens{
+			mode: .Light
+			bg: "#f6f8fa"
+			surface: "#ffffff"
+			surfaceAlt: "#eef2f6"
+			border: "#d0d7de"
+			text: "#0f172a"
+			textMuted: "#475569"
+			accent: "#0891b2"
+			accentHover: "#0e7490"
+			accentText: "#ffffff"
+			success: "#059669"
+			warning: "#d97706"
+			danger: "#dc2626"
+			info: "#0284c7"
+			focusRing: "rgba(8, 145, 178, 0.35)"
+			fontSans: "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+			fontMono: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+			radiusSm: "6px"
+			radiusMd: "10px"
+			radiusLg: "14px"
+			spaceUnit: "4px"
+			shadowSm: "0 1px 2px rgba(15, 23, 42, 0.06)"
+			shadowMd: "0 8px 24px rgba(15, 23, 42, 0.10)"
+		}
+		.Dark => ThemeTokens{
+			mode: .Dark
+			bg: "#0b1117"
+			surface: "#111923"
+			surfaceAlt: "#182230"
+			border: "#263345"
+			text: "#e2e8f0"
+			textMuted: "#94a3b8"
+			accent: "#22d3ee"
+			accentHover: "#06b6d4"
+			accentText: "#042f2e"
+			success: "#34d399"
+			warning: "#fbbf24"
+			danger: "#f87171"
+			info: "#38bdf8"
+			focusRing: "rgba(34, 211, 238, 0.40)"
+			fontSans: "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+			fontMono: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+			radiusSm: "6px"
+			radiusMd: "10px"
+			radiusLg: "14px"
+			spaceUnit: "4px"
+			shadowSm: "0 1px 3px rgba(0, 0, 0, 0.35)"
+			shadowMd: "0 10px 30px rgba(0, 0, 0, 0.50)"
+		}
+	}
+}
+
+/// Sanitizes a CSS property value so untrusted tokens cannot break out of a
+/// declaration block or close a `<style>` element.
+pub fun SanitizeCssValue(value: String) -> String {
+	let bytes = value.Bytes()
+	let n = bytes.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	var flushFrom: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		let drop = b == ';' as U8 || b == '{' as U8 || b == '}' as U8 || b == '<' as U8 ||
+			b == '>' as U8 || b == '\n' as U8 || b == '\r' as U8
+		if drop {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom == 0 {
+		return value
+	}
+	if flushFrom < n {
+		sb.AppendSlice(bytes[flushFrom..n])
+	}
+	sb.Build()
+}
+
+fun AppendCssVar(var sb: StringBuilder, name: String, value: String) {
+	sb.Append("  --lui-")
+	sb.Append(name)
+	sb.Append(": ")
+	sb.Append(SanitizeCssValue(value))
+	sb.Append(";\n")
+}
+
+fun AppendTokenBlock(var sb: StringBuilder, selector: String, t: ThemeTokens) {
+	sb.Append(selector)
+	sb.Append(" {\n")
+	AppendCssVar(var sb, "bg", t.bg)
+	AppendCssVar(var sb, "surface", t.surface)
+	AppendCssVar(var sb, "surface-alt", t.surfaceAlt)
+	AppendCssVar(var sb, "border", t.border)
+	AppendCssVar(var sb, "text", t.text)
+	AppendCssVar(var sb, "text-muted", t.textMuted)
+	AppendCssVar(var sb, "accent", t.accent)
+	AppendCssVar(var sb, "accent-hover", t.accentHover)
+	AppendCssVar(var sb, "accent-text", t.accentText)
+	AppendCssVar(var sb, "success", t.success)
+	AppendCssVar(var sb, "warning", t.warning)
+	AppendCssVar(var sb, "danger", t.danger)
+	AppendCssVar(var sb, "info", t.info)
+	AppendCssVar(var sb, "focus-ring", t.focusRing)
+	AppendCssVar(var sb, "font-sans", t.fontSans)
+	AppendCssVar(var sb, "font-mono", t.fontMono)
+	AppendCssVar(var sb, "radius-sm", t.radiusSm)
+	AppendCssVar(var sb, "radius-md", t.radiusMd)
+	AppendCssVar(var sb, "radius-lg", t.radiusLg)
+	AppendCssVar(var sb, "space-unit", t.spaceUnit)
+	AppendCssVar(var sb, "shadow-sm", t.shadowSm)
+	AppendCssVar(var sb, "shadow-md", t.shadowMd)
+	sb.Append("}\n")
+}
+
+/// Generates CSS custom properties for a single `ThemeMode` from custom tokens.
+pub fun GenerateThemeCssFromTokens(tokens: ThemeTokens) -> String {
+	var sb = StringBuilder.WithCapacity(768)
+	let selector = match tokens.mode {
+		.Light => #":root[data-theme="light"]"#
+		.Dark => #":root[data-theme="dark"]"#
+	}
+	AppendTokenBlock(var sb, selector, tokens)
+	sb.Build()
+}
+
+/// Generates CSS custom properties for a single `ThemeMode`.
+pub fun GenerateThemeCss(mode: ThemeMode) -> String {
+	GenerateThemeCssFromTokens(DefaultThemeTokens(mode))
+}
+
+/// Generates both light and dark CSS custom property blocks with a
+/// `prefers-color-scheme: dark` fallback when no explicit `data-theme` is set.
+pub fun GenerateDualThemeCss() -> String {
+	var sb = StringBuilder.WithCapacity(2304)
+	let light = DefaultThemeTokens(.Light)
+	let dark = DefaultThemeTokens(.Dark)
+	AppendTokenBlock(var sb, #":root, :root[data-theme="light"]"#, light)
+	AppendTokenBlock(var sb, #":root[data-theme="dark"]"#, dark)
+	sb.Append("@media (prefers-color-scheme: dark) {\n")
+	AppendTokenBlock(var sb, #"  :root:not([data-theme="light"])"#, dark)
+	sb.Append("}\n")
+	sb.Build()
+}
+
+/// Generates compact responsive base styles consuming `--lui-*` theme variables.
+pub fun GenerateBaseStylesCss() -> String {
+	"*,*::before,*::after{box-sizing:border-box}" +
+		"body{margin:0;background:var(--lui-bg);color:var(--lui-text);font-family:var(--lui-font-sans);line-height:1.5}" +
+		".lui-btn{display:inline-flex;align-items:center;gap:6px;border-radius:var(--lui-radius-sm);border:1px solid transparent;font-weight:600;cursor:pointer;text-decoration:none}" +
+		".lui-btn-sm{padding:4px 10px;font-size:12px}.lui-btn-md{padding:8px 14px;font-size:14px}.lui-btn-lg{padding:10px 18px;font-size:15px}" +
+		".lui-btn-primary{background:var(--lui-accent);color:var(--lui-accent-text)}" +
+		".lui-btn-secondary{background:var(--lui-surface);color:var(--lui-text);border-color:var(--lui-border)}" +
+		".lui-btn-ghost{background:transparent;color:var(--lui-text)}" +
+		".lui-btn-danger{background:var(--lui-danger);color:#fff}" +
+		".lui-badge,.lui-tag{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}" +
+		".lui-card{background:var(--lui-surface);border:1px solid var(--lui-border);border-radius:var(--lui-radius-md);padding:16px;box-shadow:var(--lui-shadow-sm)}" +
+		".lui-table-wrap{overflow-x:auto;border:1px solid var(--lui-border);border-radius:var(--lui-radius-md);background:var(--lui-surface)}" +
+		".lui-table{width:100%;border-collapse:collapse;font-size:14px}" +
+		".lui-table th,.lui-table td{padding:10px 12px;border-bottom:1px solid var(--lui-border);text-align:left}" +
+		".lui-terminal{background:#0b1117;color:#e2e8f0;font-family:var(--lui-font-mono);border-radius:var(--lui-radius-md);overflow:hidden}" +
+		".lui-shell{display:grid;grid-template-columns:240px 1fr;min-height:100vh}" +
+		"@media (max-width:768px){.lui-shell{grid-template-columns:1fr}}"
+}

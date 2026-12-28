@@ -1,0 +1,10 @@
+[package]
+name = "loom-ui"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin zero-dependency responsive Web UI component library with Lin Cyan dual themes, zero-trust SSR escaping, and ops widgets."
+description_zh = "纯 Lin 零依赖响应式 Web UI 组件库，内置 Lin Cyan 亮/暗双主题 Token、零信任 SSR 转义与运维大盘组件。"
+license = "Apache-2.0"
+
+[dependencies]

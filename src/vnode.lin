@@ -1,0 +1,530 @@
+//! Immutable declarative `VNode` representation and zero-trust headless SSR renderer.
+//!
+//! Security guarantees:
+//! - All text nodes and attribute values are strictly HTML-escaped (`& < > " '`).
+//! - Tag names are restricted to ASCII `[a-z0-9-]` (invalid tags fall back to `div`).
+//! - Attribute names are restricted to ASCII `[a-zA-Z0-9_:-]`, and inline event
+//!   handler attributes (`on*`) are unconditionally stripped.
+//! - URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `xlink:href`)
+//!   are validated against an explicit scheme allow-list (`http`, `https`, `mailto`,
+//!   `tel`, or safe relative URLs), blocking `javascript:`, `vbscript:`, `data:`,
+//!   `blob:`, and `file:` including mixed-case and control-character obfuscation.
+//! - Rendering enforces `MAX_RENDER_DEPTH` to prevent stack exhaustion.
+
+/// Maximum nesting depth allowed during SSR rendering.
+pub const MAX_RENDER_DEPTH: I64 = 128
+
+/// Single HTML element attribute.
+pub struct Attr {
+	pub name: String
+	pub value: String
+	pub isBool: Bool
+}
+
+/// Element node inside the declarative `VNode` tree.
+pub struct VElement {
+	pub tag: String
+	pub attrs: List[Attr]
+	pub children: List[VNode]
+	pub voidEl: Bool
+}
+
+/// Immutable virtual DOM node for zero-DOM direct SSR rendering.
+pub enum VNode {
+	Text(String)
+	Element(VElement)
+	Fragment(List[VNode])
+	Empty
+}
+
+/// Appends HTML-escaped text to `sb` using bulk slice flushes over clean runs.
+/// Escapes `&`, `<`, `>`, `"`, and `'`.
+pub fun EscapeHtmlInto(var sb: StringBuilder, s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
+	var i: I64 = 0
+	var flushFrom: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		// All 5 HTML-special ASCII bytes (`"`, `&`, `'`, `<`, `>`) are <= 62.
+		if b > 62u8 {
+			i += 1
+			continue
+		}
+		if b == '&' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&amp;")
+			flushFrom = i + 1
+		} else if b == '<' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&lt;")
+			flushFrom = i + 1
+		} else if b == '>' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&gt;")
+			flushFrom = i + 1
+		} else if b == '"' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&quot;")
+			flushFrom = i + 1
+		} else if b == '\'' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&#39;")
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom < n {
+		sb.AppendSlice(bytes[flushFrom..n])
+	}
+}
+
+/// Returns the HTML-escaped copy of `s` (zero extra allocation when clean).
+pub fun EscapeHtml(s: String) -> String {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return s
+	}
+	var i: I64 = 0
+	var needsEscape = false
+	for i < n {
+		let b = bytes[i]
+		if b <= 62u8 && (b == '&' as U8 || b == '<' as U8 || b == '>' as U8 || b == '"' as U8 || b == '\'' as U8) {
+			needsEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needsEscape {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n + 64)
+	if i > 0 {
+		sb.AppendSlice(bytes[0..i])
+	}
+	var flushFrom = i
+	for i < n {
+		let b = bytes[i]
+		if b > 62u8 {
+			i += 1
+			continue
+		}
+		if b == '&' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&amp;")
+			flushFrom = i + 1
+		} else if b == '<' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&lt;")
+			flushFrom = i + 1
+		} else if b == '>' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&gt;")
+			flushFrom = i + 1
+		} else if b == '"' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&quot;")
+			flushFrom = i + 1
+		} else if b == '\'' as U8 {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			sb.Append("&#39;")
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom < n {
+		sb.AppendSlice(bytes[flushFrom..n])
+	}
+	sb.Build()
+}
+
+fun ToLowerAsciiByte(b: U8) -> U8 {
+	if b >= 'A' as U8 && b <= 'Z' as U8 {
+		(b as I64 + 32) as U8
+	} else {
+		b
+	}
+}
+
+fun AsciiEqIgnoreCase(a: String, lowerLit: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = lowerLit.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		if ToLowerAsciiByte(ab[i]) != bb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun StartsWithOnIgnoreCase(name: String) -> Bool {
+	let b = name.Bytes()
+	if b.Len() < 3 {
+		return false
+	}
+	ToLowerAsciiByte(b[0]) == 'o' as U8 && ToLowerAsciiByte(b[1]) == 'n' as U8
+}
+
+fun IsUrlAttrName(name: String) -> Bool {
+	AsciiEqIgnoreCase(name, "href") || AsciiEqIgnoreCase(name, "src") ||
+		AsciiEqIgnoreCase(name, "action") || AsciiEqIgnoreCase(name, "formaction") ||
+		AsciiEqIgnoreCase(name, "poster") || AsciiEqIgnoreCase(name, "xlink:href")
+}
+
+fun MatchSchemeLower(buf: Slice[U8], len: I64, lit: String) -> Bool {
+	let lb = lit.Bytes()
+	if len != lb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if buf[i] != lb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Checks whether `url` is safe to emit inside HTML URL attributes (`href`, `src`, etc.).
+/// Zero-allocation stack buffer scanner that strips ASCII whitespace and control characters
+/// before inspecting any scheme prefix.
+/// Allows only `http:`, `https:`, `mailto:`, `tel:`, and relative paths/fragments.
+pub fun IsSafeUrl(url: String) -> Bool {
+	let bytes = url.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return true
+	}
+	var schemeBuf: Array[U8, 16] = Array.Zero()
+	var schemeLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			i += 1
+			continue
+		}
+		if b == '/' as U8 || b == '?' as U8 || b == '#' as U8 {
+			// Protocol-relative `//host` is rejected to prevent unexpected cross-origin redirects.
+			if schemeLen == 0 && b == '/' as U8 {
+				var j = i + 1
+				for j < n && (bytes[j] <= 0x20u8 || bytes[j] == 0x7Fu8) {
+					j += 1
+				}
+				if j < n && bytes[j] == '/' as U8 {
+					return false
+				}
+			}
+			return true
+		}
+		if b == ':' as U8 {
+			if schemeLen > 16 {
+				return false
+			}
+			let sl = schemeBuf.AsSlice()
+			return MatchSchemeLower(sl, schemeLen, "http") ||
+				MatchSchemeLower(sl, schemeLen, "https") ||
+				MatchSchemeLower(sl, schemeLen, "mailto") || MatchSchemeLower(sl, schemeLen, "tel")
+		}
+		if schemeLen < 16 {
+			schemeBuf[schemeLen] = ToLowerAsciiByte(b)
+		}
+		schemeLen += 1
+		i += 1
+	}
+	// Relative URL without scheme.
+	true
+}
+
+/// Returns `url` if safe, or `""` when rejected (fail-closed).
+pub fun SanitizeUrl(url: String) -> String {
+	if IsSafeUrl(url) { url } else { "" }
+}
+
+/// Validates and normalizes an HTML tag name to lowercase ASCII `[a-z0-9-]`.
+/// Returns `"div"` if `tag` is empty or contains disallowed characters.
+pub fun SanitizeTagName(tag: String) -> String {
+	let bytes = tag.Bytes()
+	let n = bytes.Len()
+	if n == 0 || n > 32 {
+		return "div"
+	}
+	let first = ToLowerAsciiByte(bytes[0])
+	if first < 'a' as U8 || first > 'z' as U8 {
+		return "div"
+	}
+	var needsLower = false
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		let okLower = (b >= 'a' as U8 && b <= 'z' as U8) || (b >= '0' as U8 && b <= '9' as U8) || b == '-' as U8
+		let okUpper = b >= 'A' as U8 && b <= 'Z' as U8
+		if !okLower && !okUpper {
+			return "div"
+		}
+		if okUpper {
+			needsLower = true
+		}
+		i += 1
+	}
+	if !needsLower {
+		return tag
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		sb.AppendByte(ToLowerAsciiByte(bytes[i]))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Returns `true` iff `name` is a valid non-event HTML attribute name.
+pub fun IsSafeAttrName(name: String) -> Bool {
+	let bytes = name.Bytes()
+	let n = bytes.Len()
+	if n == 0 || n > 64 {
+		return false
+	}
+	if StartsWithOnIgnoreCase(name) {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		let ok = (b >= 'a' as U8 && b <= 'z' as U8) || (b >= 'A' as U8 && b <= 'Z' as U8) ||
+			(b >= '0' as U8 && b <= '9' as U8) || b == '-' as U8 || b == '_' as U8 || b == ':' as U8
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Checks inline `style` attributes for legacy script execution vectors.
+fun IsSafeInlineStyle(val: String) -> Bool {
+	let bytes = val.Bytes()
+	let n = bytes.Len()
+	let lower = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			lower.AppendByte(ToLowerAsciiByte(b))
+		}
+		i += 1
+	}
+	let norm = lower.Build()
+	!norm.Contains("expression(") && !norm.Contains("javascript:") &&
+		!norm.Contains("vbscript:") && !norm.Contains("url(")
+}
+
+fun RenderAttrInto(var sb: StringBuilder, attr: Attr) {
+	if !IsSafeAttrName(attr.name) {
+		return
+	}
+	if attr.isBool {
+		sb.AppendByte(' ' as U8)
+		sb.Append(attr.name)
+		return
+	}
+	if IsUrlAttrName(attr.name) && !IsSafeUrl(attr.value) {
+		return
+	}
+	if AsciiEqIgnoreCase(attr.name, "style") && !IsSafeInlineStyle(attr.value) {
+		return
+	}
+	sb.AppendByte(' ' as U8)
+	sb.Append(attr.name)
+	sb.Append("=\"")
+	EscapeHtmlInto(var sb, attr.value)
+	sb.AppendByte('"' as U8)
+}
+
+fun RenderNodeDepth(node: VNode, var sb: StringBuilder, depth: I64) {
+	if depth > MAX_RENDER_DEPTH {
+		sb.Append("<!-- max-depth -->")
+		return
+	}
+	match node {
+		.Empty => {}
+		.Text(t) => EscapeHtmlInto(var sb, t)
+		.Fragment(items) => {
+			var i: I64 = 0
+			for i < items.Len() {
+				RenderNodeDepth(items[i], var sb, depth)
+				i += 1
+			}
+		}
+		.Element(el) => {
+			let tag = SanitizeTagName(el.tag)
+			sb.AppendByte('<' as U8)
+			sb.Append(tag)
+			var ai: I64 = 0
+			for ai < el.attrs.Len() {
+				RenderAttrInto(var sb, el.attrs[ai])
+				ai += 1
+			}
+			if el.voidEl {
+				sb.Append(" />")
+				return
+			}
+			sb.AppendByte('>' as U8)
+			var ci: I64 = 0
+			for ci < el.children.Len() {
+				RenderNodeDepth(el.children[ci], var sb, depth + 1)
+				ci += 1
+			}
+			sb.Append("</")
+			sb.Append(tag)
+			sb.AppendByte('>' as U8)
+		}
+	}
+}
+
+/// Renders `node` directly into `sb` without building any intermediate DOM tree.
+pub fun RenderInto(node: VNode, var sb: StringBuilder) {
+	RenderNodeDepth(node, var sb, 0)
+}
+
+/// Renders `node` to an HTML string using `initialCap` bytes of builder capacity.
+pub fun RenderWithCapacity(node: VNode, initialCap: I64) -> String {
+	let cap = if initialCap < 64 { 64 } else { initialCap }
+	var sb = StringBuilder.WithCapacity(cap)
+	RenderNodeDepth(node, var sb, 0)
+	sb.Build()
+}
+
+/// Renders `node` to an HTML string with zero intermediate DOM allocation.
+pub fun Render(node: VNode) -> String {
+	RenderWithCapacity(node, 256)
+}
+
+// --- Attribute helpers ---
+
+pub fun NewAttr(name: String, value: String) -> Attr {
+	Attr{ name: name; value: value; isBool: false }
+}
+
+pub fun BoolAttr(name: String) -> Attr {
+	Attr{ name: name; value: ""; isBool: true }
+}
+
+pub fun ClassAttr(cls: String) -> Attr {
+	NewAttr("class", cls)
+}
+
+pub fun IdAttr(id: String) -> Attr {
+	NewAttr("id", id)
+}
+
+pub fun HrefAttr(url: String) -> Attr {
+	NewAttr("href", url)
+}
+
+pub fun RoleAttr(role: String) -> Attr {
+	NewAttr("role", role)
+}
+
+pub fun AriaAttr(suffix: String, value: String) -> Attr {
+	NewAttr("aria-" + suffix, value)
+}
+
+pub fun DataAttr(suffix: String, value: String) -> Attr {
+	NewAttr("data-" + suffix, value)
+}
+
+pub fun StyleAttr(css: String) -> Attr {
+	NewAttr("style", css)
+}
+
+// --- Element constructors ---
+
+pub fun Txt(s: String) -> VNode {
+	.Text(s)
+}
+
+pub fun Frag(children: List[VNode]) -> VNode {
+	.Fragment(children)
+}
+
+pub fun El(tag: String, attrs: List[Attr], children: List[VNode]) -> VNode {
+	.Element(VElement{
+		tag: tag
+		attrs: attrs
+		children: children
+		voidEl: false
+	})
+}
+
+pub fun VoidEl(tag: String, attrs: List[Attr]) -> VNode {
+	.Element(VElement{
+		tag: tag
+		attrs: attrs
+		children: []
+		voidEl: true
+	})
+}
+
+pub fun Div(cls: String, children: List[VNode]) -> VNode {
+	if cls.Len() == 0 {
+		El("div", [], children)
+	} else {
+		El("div", [ClassAttr(cls)], children)
+	}
+}
+
+pub fun Span(cls: String, text: String) -> VNode {
+	if cls.Len() == 0 {
+		El("span", [], [Txt(text)])
+	} else {
+		El("span", [ClassAttr(cls)], [Txt(text)])
+	}
+}
+
+pub fun P(cls: String, text: String) -> VNode {
+	if cls.Len() == 0 {
+		El("p", [], [Txt(text)])
+	} else {
+		El("p", [ClassAttr(cls)], [Txt(text)])
+	}
+}
+
+pub fun Link(href: String, cls: String, label: String) -> VNode {
+	let attrs: List[Attr] = [HrefAttr(href)]
+	if cls.Len() > 0 {
+		attrs.Push(ClassAttr(cls))
+	}
+	El("a", attrs, [Txt(label)])
+}
