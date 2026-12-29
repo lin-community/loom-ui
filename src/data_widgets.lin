@@ -103,7 +103,68 @@ fun RowCell(row: TableRow, colIdx: I64) -> String {
 	}
 }
 
-/// Returns a stably sorted copy of `rows` by `colIdx` in `dir` order.
+fun RowLessThan(a: TableRow, b: TableRow, colIdx: I64, asc: Bool) -> Bool {
+	let cmp = CompareStrings(RowCell(a, colIdx), RowCell(b, colIdx))
+	if asc { cmp < 0 } else { cmp > 0 }
+}
+
+fun InsertionSortRange(rows: List[TableRow], lo: I64, hi: I64, colIdx: I64, asc: Bool) {
+	var i = lo + 1
+	for i < hi {
+		let keyRow = rows[i]
+		var j = i - 1
+		for j >= lo && RowLessThan(keyRow, rows[j], colIdx, asc) {
+			rows[j + 1] = rows[j]
+			j -= 1
+		}
+		rows[j + 1] = keyRow
+		i += 1
+	}
+}
+
+fun MergeSortRange(rows: List[TableRow], tmp: List[TableRow], lo: I64, hi: I64, colIdx: I64, asc: Bool) {
+	if hi - lo <= 16 {
+		InsertionSortRange(rows, lo, hi, colIdx, asc)
+		return
+	}
+	let mid = lo + (hi - lo) / 2
+	MergeSortRange(rows, tmp, lo, mid, colIdx, asc)
+	MergeSortRange(rows, tmp, mid, hi, colIdx, asc)
+	// Fast skip when already ordered across the split boundary.
+	if !RowLessThan(rows[mid], rows[mid - 1], colIdx, asc) {
+		return
+	}
+	var i = lo
+	var j = mid
+	var k = lo
+	for i < mid && j < hi {
+		if RowLessThan(rows[j], rows[i], colIdx, asc) {
+			tmp[k] = rows[j]
+			j += 1
+		} else {
+			tmp[k] = rows[i]
+			i += 1
+		}
+		k += 1
+	}
+	for i < mid {
+		tmp[k] = rows[i]
+		i += 1
+		k += 1
+	}
+	for j < hi {
+		tmp[k] = rows[j]
+		j += 1
+		k += 1
+	}
+	var p = lo
+	for p < hi {
+		rows[p] = tmp[p]
+		p += 1
+	}
+}
+
+/// Returns a stably sorted copy of `rows` by `colIdx` in `dir` order (`O(n log n)` stable merge sort).
 pub fun SortTableRows(rows: List[TableRow], colIdx: I64, dir: SortDir) -> List[TableRow] {
 	let n = rows.Len()
 	let out = List[TableRow].WithCapacity(n)
@@ -115,24 +176,31 @@ pub fun SortTableRows(rows: List[TableRow], colIdx: I64, dir: SortDir) -> List[T
 	if dir == .None || colIdx < 0 || n <= 1 {
 		return out
 	}
-	// Stable insertion sort (deterministic, zero extra heap allocation).
+	let asc = dir == .Asc
+	// O(n) pre-check: avoid merge scratch allocation when already sorted.
+	var alreadySorted = true
 	i = 1
 	for i < n {
-		let keyRow = out[i]
-		let keyVal = RowCell(keyRow, colIdx)
-		var j = i - 1
-		for j >= 0 {
-			let cmp = CompareStrings(RowCell(out[j], colIdx), keyVal)
-			let swap = if dir == .Asc { cmp > 0 } else { cmp < 0 }
-			if !swap {
-				break
-			}
-			out[j + 1] = out[j]
-			j -= 1
+		if RowLessThan(out[i], out[i - 1], colIdx, asc) {
+			alreadySorted = false
+			break
 		}
-		out[j + 1] = keyRow
 		i += 1
 	}
+	if alreadySorted {
+		return out
+	}
+	if n <= 16 {
+		InsertionSortRange(out, 0, n, colIdx, asc)
+		return out
+	}
+	let tmp = List[TableRow].WithCapacity(n)
+	i = 0
+	for i < n {
+		tmp.Push(out[i])
+		i += 1
+	}
+	MergeSortRange(out, tmp, 0, n, colIdx, asc)
 	out
 }
 
@@ -166,9 +234,12 @@ pub fun PaginateTableRows(rows: List[TableRow], page: I64, pageSize: I64) -> Lis
 /// Renders a sortable, paginated `DataTable` directly to a `StringBuilder`
 /// to avoid building hundreds of intermediate `VNode` allocations on large tables.
 pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
-	let sorted = SortTableRows(props.rows, props.sortCol, props.sortDir)
-	let paged = PaginateTableRows(sorted, props.page, props.pageSize)
-	let total = sorted.Len()
+	let activeRows = if props.sortDir == .None || props.sortCol < 0 || props.rows.Len() <= 1 {
+		props.rows
+	} else {
+		SortTableRows(props.rows, props.sortCol, props.sortDir)
+	}
+	let total = activeRows.Len()
 	let effSize = if props.pageSize < 1 {
 		if total > 0 { total } else { 1 }
 	} else {
@@ -186,6 +257,13 @@ pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
 	} else {
 		props.page
 	}
+	let start = if total == 0 {
+		0
+	} else {
+		(effPage - 1) * effSize
+	}
+	let rem = if total > start { total - start } else { 0 }
+	let pageCount = if rem < effSize { rem } else { effSize }
 
 	sb.Append(#"<div class="lui-table-wrap""#)
 	if props.id.Len() > 0 {
@@ -201,21 +279,25 @@ pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
 	}
 
 	sb.Append("<thead><tr>")
+	let colCount = props.columns.Len()
 	var ci: I64 = 0
-	for ci < props.columns.Len() {
+	for ci < colCount {
 		let col = props.columns[ci]
-		sb.Append(#"<th scope="col" class="lui-align-"#)
-		sb.Append(col.align.ToString())
-		sb.AppendByte('"' as U8)
+		match col.align {
+			.Left => sb.Append(#"<th scope="col" class="lui-align-left""#)
+			.Center => sb.Append(#"<th scope="col" class="lui-align-center""#)
+			.Right => sb.Append(#"<th scope="col" class="lui-align-right""#)
+		}
 		if col.sortable {
-			let sortVal = if ci == props.sortCol {
-				props.sortDir.ToString()
+			if ci == props.sortCol {
+				match props.sortDir {
+					.Asc => sb.Append(#" aria-sort="ascending""#)
+					.Desc => sb.Append(#" aria-sort="descending""#)
+					.None => sb.Append(#" aria-sort="none""#)
+				}
 			} else {
-				"none"
+				sb.Append(#" aria-sort="none""#)
 			}
-			sb.Append(" aria-sort=\"")
-			sb.Append(sortVal)
-			sb.AppendByte('"' as U8)
 		}
 		sb.Append(" data-col=\"")
 		EscapeHtmlInto(var sb, col.key)
@@ -226,12 +308,8 @@ pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
 	}
 	sb.Append("</tr></thead><tbody>")
 
-	if paged.Len() == 0 {
-		let colSpan = if props.columns.Len() > 0 {
-			props.columns.Len()
-		} else {
-			1
-		}
+	if pageCount == 0 {
+		let colSpan = if colCount > 0 { colCount } else { 1 }
 		sb.Append(#"<tr class="lui-table-empty"><td colspan=""#)
 		sb.AppendI64(colSpan)
 		sb.Append("\">")
@@ -242,19 +320,24 @@ pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
 		})
 		sb.Append("</td></tr>")
 	} else {
-		var ri: I64 = 0
-		for ri < paged.Len() {
-			let row = paged[ri]
+		let endIdx = start + pageCount
+		var ri = start
+		for ri < endIdx {
+			let row = activeRows[ri]
 			sb.Append("<tr data-row-id=\"")
 			EscapeHtmlInto(var sb, row.id)
 			sb.Append("\">")
+			let cellCount = row.cells.Len()
 			ci = 0
-			for ci < props.columns.Len() {
-				let col = props.columns[ci]
-				sb.Append("<td class=\"lui-align-")
-				sb.Append(col.align.ToString())
-				sb.Append("\">")
-				EscapeHtmlInto(var sb, RowCell(row, ci))
+			for ci < colCount {
+				match props.columns[ci].align {
+					.Left => sb.Append(#"<td class="lui-align-left">"#)
+					.Center => sb.Append(#"<td class="lui-align-center">"#)
+					.Right => sb.Append(#"<td class="lui-align-right">"#)
+				}
+				if ci < cellCount {
+					EscapeHtmlInto(var sb, row.cells[ci])
+				}
 				sb.Append("</td>")
 				ci += 1
 			}
@@ -278,8 +361,14 @@ pub fun RenderDataTableInto(props: DataTableProps, var sb: StringBuilder) {
 
 /// Renders a sortable, paginated `DataTable` directly into an HTML string.
 pub fun RenderDataTable(props: DataTableProps) -> String {
-	let estCap = 256 + props.rows.Len() * (props.columns.Len() * 40 + 32)
-	var sb = StringBuilder.WithCapacity(if estCap > 65536 { 65536 } else { estCap })
+	let total = props.rows.Len()
+	let effSize = if props.pageSize < 1 || props.pageSize > total {
+		total
+	} else {
+		props.pageSize
+	}
+	let estCap = 512 + effSize * (props.columns.Len() * 52 + 44)
+	var sb = StringBuilder.WithCapacity(if estCap > 262144 { 262144 } else { estCap })
 	RenderDataTableInto(props, var sb)
 	sb.Build()
 }
@@ -386,27 +475,51 @@ fun EffectiveTreeMaxDepth(requested: I64) -> I64 {
 	}
 }
 
+fun CountVisibleTreeNodes(nodes: List[TreeNode], depth: I64, maxDepth: I64) -> I64 {
+	var total: I64 = 0
+	var i: I64 = 0
+	let n = nodes.Len()
+	for i < n {
+		total += 1
+		if depth < maxDepth && nodes[i].expanded && nodes[i].children.Len() > 0 {
+			total += CountVisibleTreeNodes(nodes[i].children, depth + 1, maxDepth)
+		}
+		i += 1
+	}
+	total
+}
+
 fun RenderTreeNodeInto(node: TreeNode, depth: I64, maxDepth: I64, var sb: StringBuilder) {
 	if depth >= maxDepth {
 		sb.Append(#"<li role="treeitem" class="lui-tree-truncated" data-depth-limit="true">...</li>"#)
 		return
 	}
 	let hasChildren = node.children.Len() > 0
-	sb.Append(#"<li role="treeitem" class="lui-tree-item"#)
 	if node.selected {
-		sb.Append(" lui-tree-selected")
+		sb.Append(#"<li role="treeitem" class="lui-tree-item lui-tree-selected" data-node-id=""#)
+	} else {
+		sb.Append(#"<li role="treeitem" class="lui-tree-item" data-node-id=""#)
 	}
-	sb.Append(#"" data-node-id=""#)
 	EscapeHtmlInto(var sb, node.id)
-	sb.Append(#"" aria-selected=""#)
-	sb.Append(if node.selected { "true" } else { "false" })
-	sb.AppendByte('"' as U8)
 	if hasChildren {
-		sb.Append(" aria-expanded=\"")
-		sb.Append(if node.expanded { "true" } else { "false" })
-		sb.AppendByte('"' as U8)
+		if node.selected {
+			if node.expanded {
+				sb.Append(#"" aria-selected="true" aria-expanded="true"><div class="lui-tree-row">"#)
+			} else {
+				sb.Append(#"" aria-selected="true" aria-expanded="false"><div class="lui-tree-row">"#)
+			}
+		} else {
+			if node.expanded {
+				sb.Append(#"" aria-selected="false" aria-expanded="true"><div class="lui-tree-row">"#)
+			} else {
+				sb.Append(#"" aria-selected="false" aria-expanded="false"><div class="lui-tree-row">"#)
+			}
+		}
+	} else if node.selected {
+		sb.Append(#"" aria-selected="true"><div class="lui-tree-row">"#)
+	} else {
+		sb.Append(#"" aria-selected="false"><div class="lui-tree-row">"#)
 	}
-	sb.Append(#"><div class="lui-tree-row">"#)
 	if node.href.Len() > 0 && IsSafeUrl(node.href) {
 		sb.Append(#"<a class="lui-tree-link" href=""#)
 		EscapeHtmlInto(var sb, node.href)
@@ -461,7 +574,10 @@ pub fun RenderTreeViewInto(props: TreeViewProps, var sb: StringBuilder) {
 
 /// Renders a depth-bounded `TreeView` directly into an HTML string.
 pub fun RenderTreeView(props: TreeViewProps) -> String {
-	var sb = StringBuilder.WithCapacity(512 + props.roots.Len() * 128)
+	let maxDepth = EffectiveTreeMaxDepth(props.maxDepth)
+	let visNodes = CountVisibleTreeNodes(props.roots, 0, maxDepth)
+	let estCap = 256 + visNodes * 240
+	var sb = StringBuilder.WithCapacity(if estCap > 262144 { 262144 } else { estCap })
 	RenderTreeViewInto(props, var sb)
 	sb.Build()
 }
@@ -618,7 +734,6 @@ pub fun FilterNavByRoles(items: List[NavItem], userRoles: List[String]) -> List[
 
 /// Renders the responsive `AppShell` dashboard layout directly to `sb`.
 pub fun RenderAppShellInto(props: AppShellProps, var sb: StringBuilder) {
-	let visibleNav = FilterNavByRoles(props.navItems, props.userRoles)
 	let nextTheme = match props.theme {
 		.Light => "dark"
 		.Dark => "light"
@@ -630,14 +745,18 @@ pub fun RenderAppShellInto(props: AppShellProps, var sb: StringBuilder) {
 	EscapeHtmlInto(var sb, props.appName)
 	sb.Append(#"</div><nav class="lui-nav" aria-label="Primary">"#)
 	var ni: I64 = 0
-	for ni < visibleNav.Len() {
-		let item = visibleNav[ni]
-		let safeHref = IsSafeUrl(item.href)
-		sb.Append("<a class=\"lui-nav-item")
-		if item.active {
-			sb.Append(" lui-nav-active")
+	for ni < props.navItems.Len() {
+		let item = props.navItems[ni]
+		if !HasRequiredRole(props.userRoles, item.requiredRole) {
+			ni += 1
+			continue
 		}
-		sb.Append(#"" data-nav-id=""#)
+		let safeHref = IsSafeUrl(item.href)
+		if item.active {
+			sb.Append(#"<a class="lui-nav-item lui-nav-active" data-nav-id=""#)
+		} else {
+			sb.Append(#"<a class="lui-nav-item" data-nav-id=""#)
+		}
 		EscapeHtmlInto(var sb, item.id)
 		sb.AppendByte('"' as U8)
 		if item.active {
@@ -705,7 +824,7 @@ pub fun RenderAppShellInto(props: AppShellProps, var sb: StringBuilder) {
 
 /// Renders the responsive `AppShell` dashboard layout directly into an HTML string.
 pub fun RenderAppShell(props: AppShellProps) -> String {
-	var sb = StringBuilder.WithCapacity(2048)
+	var sb = StringBuilder.WithCapacity(4096)
 	RenderAppShellInto(props, var sb)
 	sb.Build()
 }

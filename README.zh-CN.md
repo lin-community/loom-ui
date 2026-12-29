@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/loom-ui" = "0.1.0"
+"lin-community/loom-ui" = "0.1.2"
 ```
 
 ## 核心能力
@@ -17,9 +17,9 @@
   - `ThemeMode`（`Light` / `Dark`）、`DefaultThemeTokens`、`GenerateThemeCss`、`GenerateDualThemeCss`（含 `prefers-color-scheme: dark` 回退）与 `GenerateBaseStylesCss`。
   - `SanitizeCssValue` 过滤 `;`、`{`、`}`、`<`、`>`、`\n`、`\r`，防止 CSS 声明块与 `<style>` 逃逸注入。
 - **零信任 `VNode` 与直写式 SSR（`src/vnode.lin`）**：
-  - 严格转义 `&`、`<`、`>`、`"`、`'`，结合 `b > 62` 快速跳过与 `StringBuilder.AppendSlice` 分段直写。
+  - 严格转义 `&`、`<`、`>`、`"`、`'`，结合 `core.simd.U8x16` SIMD 扫描与直接块写入（`EscapeHtml`、`EscapeHtmlInto`、`EscapeHtmlBytesInto`、`RenderIntoBytes`）。
   - **零堆分配**栈缓冲 `IsSafeUrl`：先剥离 ASCII 空白与控制字符，再校验白名单协议（`http`/`https`/`mailto`/`tel` 与安全相对路径），严拒 `javascript:`、`vbscript:`、`data:`、`blob:`、`file:`、协议相对 `//host` 及反斜杠变体（`\\host`、`/\host`、`\/host`）。
-  - 标签名限定 `[a-z0-9-]`、无条件剥离 `on*` 内联事件属性、过滤危险内联 `style` 并强制 `MAX_RENDER_DEPTH = 128`。
+  - 标签名限定 `[a-z0-9-]`、无条件剥离 `on*` 内联事件属性、零分配过滤 `<=256` 字节危险内联 `style` 并强制 `MAX_RENDER_DEPTH = 128`。
 - **基础组件与表单校验（`src/components.lin`）**：
   - `Button`（变体/尺寸/加载/禁用/安全链接按钮）、`Badge`、`Tag`、`Input`、`Select`、`FormField` + `ValidateField` / `ValidateForm`、`Tabs`、`Drawer`、`Modal`、`Toast`、`MetricCard`。
 - **数据与运维大盘组件（`src/data_widgets.lin`）**：
@@ -30,14 +30,16 @@
 
 ## 基准测试
 
-实测环境：`aarch64-macos`、`lin 0.22.0-dev`、`lin bench --samples 5 --compare p3_base .`：
+实测环境：`aarch64-macos`、**Lin `0.22.0-rc.1`**、`lin bench --opt speed --samples 5 --time 200ms`（保留全部 XSS/URL/style/深度校验）：
 
-| 基准项 | 优化前 (`p3_base`) | 优化后 | 提升 | 吞吐率 | B/op | allocs/op |
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 吞吐率 | B/op（`0.1.1` -> `0.1.2`） | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchRenderDataTable100Rows` | `109.0 us` | `68.2 us` | **`-37.4%`** | - | `74.2 KB` | `7` |
-| `BenchRenderAppShellDashboard` | `21.7 us` | `11.5 us` | **`-47.2%`** | - | `7.2 KB` | `6`（原 `14`） |
-| `BenchRenderTreeView200Nodes` | `130.0 us` | `43.7 us` | **`-66.4%`** | - | `94.0 KB` | `6`（原 `206`） |
-| `BenchEscapeHtml4KB` | `54.6 us` | `12.6 us` | **`-76.9%`** | **`308.9 MB/s`** | `8.0 KB` | `1` |
+| `BenchRenderDataTable100Rows` | `68.5 us` | **`36.4 us`** | **1.88×** | - | `74.2 KB` -> **`35.6 KB`**（-52%） | `7` -> **`6`** |
+| `BenchRenderTreeView200Nodes` | `51.7 us` | **`30.1 us`** | **1.72×** | - | `94.0 KB` -> **`47.2 KB`**（-50%） | `6` -> **`2`** |
+| `BenchRenderAppShellDashboard` | `11.0 us` | **`7.6 us`** | **1.45×** | - | `7.2 KB` -> **`4.0 KB`**（-44%） | `6` -> **`2`** |
+| `BenchEscapeHtml4KB`（密集 XSS） | `12.3 us` | **`6.7 us`** | **1.84×** | **`585.9 MB/s`** | `8.0 KB` -> **`5.5 KB`**（-31%） | `1` -> **`1`** |
+| `BenchEscapeHtmlBytesInto4KB` | — | **`6.0 us`** | **2.05×** | **`651.7 MB/s`** | **`0 B`** | **`0`** |
+| `BenchEscapeHtmlClean4KB`（纯文本） | — | **`297.6 ns`** | — | **`12.61 GB/s`** | **`0 B`** | **`0`** |
 
 ## 许可证
 

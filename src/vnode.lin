@@ -11,6 +11,9 @@
 //!   `blob:`, and `file:` including mixed-case and control-character obfuscation.
 //! - Rendering enforces `MAX_RENDER_DEPTH` to prevent stack exhaustion.
 
+import core.mem
+import core.simd
+
 /// Maximum nesting depth allowed during SSR rendering.
 pub const MAX_RENDER_DEPTH: I64 = 128
 
@@ -37,7 +40,226 @@ pub enum VNode {
 	Empty
 }
 
-/// Appends HTML-escaped text to `sb` using bulk slice flushes over clean runs.
+@Inline
+@NoGC
+fun Ctz16(mask: U32) -> I64 {
+	var m = mask
+	var c: I64 = 0
+	if (m & 0xFFu32) == 0u32 {
+		c += 8
+		m = m >> 8u32
+	}
+	if (m & 0x0Fu32) == 0u32 {
+		c += 4
+		m = m >> 4u32
+	}
+	if (m & 0x03u32) == 0u32 {
+		c += 2
+		m = m >> 2u32
+	}
+	if (m & 0x01u32) == 0u32 {
+		c += 1
+	}
+	c
+}
+
+/// SIMD `U8x16` pass counting total extra bytes needed to HTML-escape `[0, n)`.
+/// Returns `0` when the input contains none of `&`, `<`, `>`, `"`, `'`.
+// SAFETY: caller must ensure `bp` points to at least `n` readable bytes.
+@NoGC
+unsafe fun HtmlEscapedExtraPtr(bp: *U8, n: I64) -> I64 {
+	var i: I64 = 0
+	var extra: I64 = 0
+	let vAmp = simd.U8x16.Splat(b'&')
+	let vLt = simd.U8x16.Splat(b'<')
+	let vGt = simd.U8x16.Splat(b'>')
+	let vQuot = simd.U8x16.Splat(b'"')
+	let vApos = simd.U8x16.Splat(b'\'')
+	let vZero = simd.U8x16.Splat(0u8)
+	for n - i >= 16 {
+		// SAFETY: `n - i >= 16` guarantees 16 readable bytes at `bp + i`.
+		let v = unsafe { simd.U8x16.Load(bp + i) }
+		var m = v.BitXor(vAmp)
+			.Min(v.BitXor(vLt))
+			.Min(v.BitXor(vGt))
+			.Min(v.BitXor(vQuot))
+			.Min(v.BitXor(vApos))
+			.EqMask(vZero)
+		for m != 0u32 {
+			let bit = Ctz16(m)
+			// SAFETY: `0 <= bit < 16` and `i + 16 <= n`, so `bp + i + bit` is in bounds.
+			let b = unsafe { *(bp + i + bit) }
+			if b == b'<' || b == b'>' {
+				extra += 3
+			} else if b == b'&' || b == b'\'' {
+				extra += 4
+			} else {
+				extra += 5
+			}
+			m = m & m - 1u32
+		}
+		i += 16
+	}
+	for i < n {
+		// SAFETY: `0 <= i < n` keeps `bp + i` within `[0, n)`.
+		let b = unsafe { *(bp + i) }
+		if b <= 62u8 {
+			if b == b'<' || b == b'>' {
+				extra += 3
+			} else if b == b'&' || b == b'\'' {
+				extra += 4
+			} else if b == b'"' {
+				extra += 5
+			}
+		}
+		i += 1
+	}
+	extra
+}
+
+/// SIMD `U8x16` direct-write HTML escaper: copies clean 16-byte chunks via `U8x16.Store`
+/// and drains per-chunk special bitmasks directly into `dst`.
+// SAFETY: caller must ensure `src` has `n` readable bytes and `dst` has at least `n + extra` writable bytes.
+@NoGC
+unsafe fun WriteEscapedHtmlPtr(src: *U8, n: I64, dst: *U8) -> I64 {
+	var i: I64 = 0
+	var out: I64 = 0
+	let vAmp = simd.U8x16.Splat(b'&')
+	let vLt = simd.U8x16.Splat(b'<')
+	let vGt = simd.U8x16.Splat(b'>')
+	let vQuot = simd.U8x16.Splat(b'"')
+	let vApos = simd.U8x16.Splat(b'\'')
+	let vZero = simd.U8x16.Splat(0u8)
+	for n - i >= 16 {
+		// SAFETY: `n - i >= 16` guarantees 16 readable bytes at `src + i`.
+		let v = unsafe { simd.U8x16.Load(src + i) }
+		var m = v.BitXor(vAmp)
+			.Min(v.BitXor(vLt))
+			.Min(v.BitXor(vGt))
+			.Min(v.BitXor(vQuot))
+			.Min(v.BitXor(vApos))
+			.EqMask(vZero)
+		if m == 0u32 {
+			// SAFETY: all 16 bytes are clean; `dst + out` has at least 16 bytes remaining.
+			unsafe {
+				v.Store(dst + out)
+			}
+			out += 16
+			i += 16
+			continue
+		}
+		var pos: I64 = 0
+		for m != 0u32 {
+			let bit = Ctz16(m)
+			for pos < bit {
+				// SAFETY: `pos < bit < 16` and `dst` has capacity `n + extra`.
+				unsafe {
+					*(dst + out) = *(src + i + pos)
+				}
+				out += 1
+				pos += 1
+			}
+			// SAFETY: `0 <= bit < 16` and `dst` has room for up to 6 entity bytes per special byte.
+			unsafe {
+				let b = *(src + i + bit)
+				if b == b'&' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'a'
+					*(dst + out + 2) = b'm'
+					*(dst + out + 3) = b'p'
+					*(dst + out + 4) = b';'
+					out += 5
+				} else if b == b'<' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'l'
+					*(dst + out + 2) = b't'
+					*(dst + out + 3) = b';'
+					out += 4
+				} else if b == b'>' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'g'
+					*(dst + out + 2) = b't'
+					*(dst + out + 3) = b';'
+					out += 4
+				} else if b == b'"' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'q'
+					*(dst + out + 2) = b'u'
+					*(dst + out + 3) = b'o'
+					*(dst + out + 4) = b't'
+					*(dst + out + 5) = b';'
+					out += 6
+				} else {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'#'
+					*(dst + out + 2) = b'3'
+					*(dst + out + 3) = b'9'
+					*(dst + out + 4) = b';'
+					out += 5
+				}
+			}
+			pos = bit + 1
+			m = m & m - 1u32
+		}
+		for pos < 16 {
+			// SAFETY: `pos < 16` and `dst` has remaining capacity for clean tail bytes.
+			unsafe {
+				*(dst + out) = *(src + i + pos)
+			}
+			out += 1
+			pos += 1
+		}
+		i += 16
+	}
+	for i < n {
+		// SAFETY: `0 <= i < n` and `dst` has capacity `n + extra`.
+		unsafe {
+			let b = *(src + i)
+			if b == b'&' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'a'
+				*(dst + out + 2) = b'm'
+				*(dst + out + 3) = b'p'
+				*(dst + out + 4) = b';'
+				out += 5
+			} else if b == b'<' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'l'
+				*(dst + out + 2) = b't'
+				*(dst + out + 3) = b';'
+				out += 4
+			} else if b == b'>' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'g'
+				*(dst + out + 2) = b't'
+				*(dst + out + 3) = b';'
+				out += 4
+			} else if b == b'"' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'q'
+				*(dst + out + 2) = b'u'
+				*(dst + out + 3) = b'o'
+				*(dst + out + 4) = b't'
+				*(dst + out + 5) = b';'
+				out += 6
+			} else if b == b'\'' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'#'
+				*(dst + out + 2) = b'3'
+				*(dst + out + 3) = b'9'
+				*(dst + out + 4) = b';'
+				out += 5
+			} else {
+				*(dst + out) = b
+				out += 1
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+/// Appends HTML-escaped text to `sb` using SIMD `U8x16` scanning and bulk slice flushes over clean runs.
 /// Escapes `&`, `<`, `>`, `"`, and `'`.
 pub fun EscapeHtmlInto(var sb: StringBuilder, s: String) {
 	let bytes = s.Bytes()
@@ -45,44 +267,82 @@ pub fun EscapeHtmlInto(var sb: StringBuilder, s: String) {
 	if n == 0 {
 		return
 	}
+	if n < 16 {
+		var i: I64 = 0
+		var flushFrom: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
+				if i > flushFrom {
+					sb.AppendSlice(bytes[flushFrom..i])
+				}
+				if b == b'&' {
+					sb.Append("&amp;")
+				} else if b == b'<' {
+					sb.Append("&lt;")
+				} else if b == b'>' {
+					sb.Append("&gt;")
+				} else if b == b'"' {
+					sb.Append("&quot;")
+				} else {
+					sb.Append("&#39;")
+				}
+				flushFrom = i + 1
+			}
+			i += 1
+		}
+		if flushFrom == 0 {
+			sb.Append(s)
+		} else if flushFrom < n {
+			sb.AppendSlice(bytes[flushFrom..n])
+		}
+		return
+	}
+	var extra: I64 = 0
+	fixed (bytes) {
+		// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+		unsafe {
+			extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+		}
+	}
+	if extra == 0 {
+		sb.Append(s)
+		return
+	}
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` writes all `outLen` bytes before `stackBuf[0..written]` is read.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
+		}
+		sb.AppendSlice(stackBuf[0..written])
+		return
+	}
 	var i: I64 = 0
 	var flushFrom: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		// All 5 HTML-special ASCII bytes (`"`, `&`, `'`, `<`, `>`) are <= 62.
-		if b > 62u8 {
-			i += 1
-			continue
-		}
-		if b == '&' as U8 {
+		if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
 			if i > flushFrom {
 				sb.AppendSlice(bytes[flushFrom..i])
 			}
-			sb.Append("&amp;")
-			flushFrom = i + 1
-		} else if b == '<' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else if b == b'>' {
+				sb.Append("&gt;")
+			} else if b == b'"' {
+				sb.Append("&quot;")
+			} else {
+				sb.Append("&#39;")
 			}
-			sb.Append("&lt;")
-			flushFrom = i + 1
-		} else if b == '>' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&gt;")
-			flushFrom = i + 1
-		} else if b == '"' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&quot;")
-			flushFrom = i + 1
-		} else if b == '\'' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&#39;")
 			flushFrom = i + 1
 		}
 		i += 1
@@ -90,6 +350,87 @@ pub fun EscapeHtmlInto(var sb: StringBuilder, s: String) {
 	if flushFrom < n {
 		sb.AppendSlice(bytes[flushFrom..n])
 	}
+}
+
+/// Appends HTML-escaped UTF-8 bytes of `s` directly into `dst`, returning bytes appended.
+pub fun EscapeHtmlBytesInto(s: String, dst: List[U8]) -> I64 {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return 0
+	}
+	var extra: I64 = 0
+	if n < 16 {
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 {
+				if b == b'<' || b == b'>' {
+					extra += 3
+				} else if b == b'&' || b == b'\'' {
+					extra += 4
+				} else if b == b'"' {
+					extra += 5
+				}
+			}
+			i += 1
+		}
+	} else {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+			unsafe {
+				extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+			}
+		}
+	}
+	if extra == 0 {
+		dst.AppendSlice(bytes)
+		return n
+	}
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` initializes all `written` bytes before `stackBuf[0..written]` is read.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
+		}
+		dst.AppendSlice(stackBuf[0..written])
+		return written
+	}
+	let startLen = dst.Len()
+	dst.Reserve(outLen)
+	var i: I64 = 0
+	var flushFrom: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
+			if i > flushFrom {
+				dst.AppendSlice(bytes[flushFrom..i])
+			}
+			if b == b'&' {
+				dst.AppendSlice("&amp;".Bytes())
+			} else if b == b'<' {
+				dst.AppendSlice("&lt;".Bytes())
+			} else if b == b'>' {
+				dst.AppendSlice("&gt;".Bytes())
+			} else if b == b'"' {
+				dst.AppendSlice("&quot;".Bytes())
+			} else {
+				dst.AppendSlice("&#39;".Bytes())
+			}
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom < n {
+		dst.AppendSlice(bytes[flushFrom..n])
+	}
+	dst.Len() - startLen
 }
 
 /// Returns the HTML-escaped copy of `s` (zero extra allocation when clean).
@@ -99,69 +440,53 @@ pub fun EscapeHtml(s: String) -> String {
 	if n == 0 {
 		return s
 	}
-	var i: I64 = 0
-	var needsEscape = false
-	for i < n {
-		let b = bytes[i]
-		if b <= 62u8 && (b == '&' as U8 || b == '<' as U8 || b == '>' as U8 || b == '"' as U8 || b == '\'' as U8) {
-			needsEscape = true
-			break
+	var extra: I64 = 0
+	if n < 16 {
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 {
+				if b == b'<' || b == b'>' {
+					extra += 3
+				} else if b == b'&' || b == b'\'' {
+					extra += 4
+				} else if b == b'"' {
+					extra += 5
+				}
+			}
+			i += 1
 		}
-		i += 1
+	} else {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+			unsafe {
+				extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+			}
+		}
 	}
-	if !needsEscape {
+	if extra == 0 {
 		return s
 	}
-	let sb = StringBuilder.WithCapacity(n + 64)
-	if i > 0 {
-		sb.AppendSlice(bytes[0..i])
-	}
-	var flushFrom = i
-	for i < n {
-		let b = bytes[i]
-		if b > 62u8 {
-			i += 1
-			continue
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` initializes all `written` bytes before `String.FromBytes` reads them.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
 		}
-		if b == '&' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&amp;")
-			flushFrom = i + 1
-		} else if b == '<' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&lt;")
-			flushFrom = i + 1
-		} else if b == '>' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&gt;")
-			flushFrom = i + 1
-		} else if b == '"' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&quot;")
-			flushFrom = i + 1
-		} else if b == '\'' as U8 {
-			if i > flushFrom {
-				sb.AppendSlice(bytes[flushFrom..i])
-			}
-			sb.Append("&#39;")
-			flushFrom = i + 1
-		}
-		i += 1
+		return String.FromBytes(stackBuf[0..written])
 	}
-	if flushFrom < n {
-		sb.AppendSlice(bytes[flushFrom..n])
-	}
+	var sb = StringBuilder.WithCapacity(outLen)
+	EscapeHtmlInto(var sb, s)
 	sb.Build()
 }
 
+@Inline
 fun ToLowerAsciiByte(b: U8) -> U8 {
 	if b >= 'A' as U8 && b <= 'Z' as U8 {
 		(b as I64 + 32) as U8
@@ -170,6 +495,7 @@ fun ToLowerAsciiByte(b: U8) -> U8 {
 	}
 }
 
+@Inline
 fun AsciiEqIgnoreCase(a: String, lowerLit: String) -> Bool {
 	let ab = a.Bytes()
 	let bb = lowerLit.Bytes()
@@ -186,6 +512,7 @@ fun AsciiEqIgnoreCase(a: String, lowerLit: String) -> Bool {
 	true
 }
 
+@Inline
 fun StartsWithOnIgnoreCase(name: String) -> Bool {
 	let b = name.Bytes()
 	if b.Len() < 3 {
@@ -194,10 +521,22 @@ fun StartsWithOnIgnoreCase(name: String) -> Bool {
 	ToLowerAsciiByte(b[0]) == 'o' as U8 && ToLowerAsciiByte(b[1]) == 'n' as U8
 }
 
+@Inline
 fun IsUrlAttrName(name: String) -> Bool {
-	AsciiEqIgnoreCase(name, "href") || AsciiEqIgnoreCase(name, "src") ||
-		AsciiEqIgnoreCase(name, "action") || AsciiEqIgnoreCase(name, "formaction") ||
-		AsciiEqIgnoreCase(name, "poster") || AsciiEqIgnoreCase(name, "xlink:href")
+	let n = name.Len()
+	if n == 4 {
+		return AsciiEqIgnoreCase(name, "href")
+	}
+	if n == 3 {
+		return AsciiEqIgnoreCase(name, "src")
+	}
+	if n == 6 {
+		return AsciiEqIgnoreCase(name, "action") || AsciiEqIgnoreCase(name, "poster")
+	}
+	if n == 10 {
+		return AsciiEqIgnoreCase(name, "formaction") || AsciiEqIgnoreCase(name, "xlink:href")
+	}
+	false
 }
 
 fun MatchSchemeLower(buf: Slice[U8], len: I64, lit: String) -> Bool {
@@ -224,6 +563,20 @@ pub fun IsSafeUrl(url: String) -> Bool {
 	let n = bytes.Len()
 	if n == 0 {
 		return true
+	}
+	// Fast path for clean relative URLs starting with `/`, `?`, or `#`.
+	let b0 = bytes[0]
+	if b0 == b'#' || b0 == b'?' {
+		return true
+	}
+	if b0 == b'/' {
+		if n == 1 {
+			return true
+		}
+		let b1 = bytes[1]
+		if b1 > 0x20u8 && b1 != 0x7Fu8 && b1 != b'/' && b1 != b'\\' {
+			return true
+		}
 	}
 	var schemeBuf: Array[U8, 16] = Array.Zero()
 	var schemeLen: I64 = 0
@@ -332,22 +685,84 @@ pub fun IsSafeAttrName(name: String) -> Bool {
 	true
 }
 
-/// Checks inline `style` attributes for legacy script execution vectors.
-fun IsSafeInlineStyle(val: String) -> Bool {
-	let bytes = val.Bytes()
-	let n = bytes.Len()
-	let lower = StringBuilder.WithCapacity(n)
+fun SliceContainsAscii(hay: Slice[U8], needle: String) -> Bool {
+	let n = hay.Len()
+	let m = needle.Len()
+	if m == 0 {
+		return true
+	}
+	if m > n {
+		return false
+	}
+	let first = needle.ByteAt(0)
+	let limit = n - m
 	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b > 0x20u8 && b != 0x7Fu8 {
-			lower.AppendByte(ToLowerAsciiByte(b))
+	for i <= limit {
+		if hay[i] == first {
+			var j: I64 = 1
+			var ok = true
+			for j < m {
+				if hay[i + j] != needle.ByteAt(j) {
+					ok = false
+					break
+				}
+				j += 1
+			}
+			if ok {
+				return true
+			}
 		}
 		i += 1
 	}
-	let norm = lower.Build()
-	!norm.Contains("expression(") && !norm.Contains("javascript:") &&
-		!norm.Contains("vbscript:") && !norm.Contains("url(")
+	false
+}
+
+fun CheckSafeInlineStyleNorm(norm: Slice[U8]) -> Bool {
+	!SliceContainsAscii(norm, "expression(") && !SliceContainsAscii(norm, "javascript:") &&
+		!SliceContainsAscii(norm, "vbscript:") && !SliceContainsAscii(norm, "url(")
+}
+
+/// Checks inline `style` attributes for legacy script execution vectors (zero allocs for <= 256 bytes).
+fun IsSafeInlineStyle(val: String) -> Bool {
+	let bytes = val.Bytes()
+	let n = bytes.Len()
+	var hasTrigger = false
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'(' || b == b':' {
+			hasTrigger = true
+			break
+		}
+		i += 1
+	}
+	if !hasTrigger {
+		return true
+	}
+	if n <= 256 {
+		var buf: Array[U8, 256] = Array.Zero()
+		var outLen: I64 = 0
+		i = 0
+		for i < n {
+			let b = bytes[i]
+			if b > 0x20u8 && b != 0x7Fu8 {
+				buf[outLen] = ToLowerAsciiByte(b)
+				outLen += 1
+			}
+			i += 1
+		}
+		return CheckSafeInlineStyleNorm(buf[0..outLen])
+	}
+	let dyn = List[U8].WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = bytes[i]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			dyn.Push(ToLowerAsciiByte(b))
+		}
+		i += 1
+	}
+	CheckSafeInlineStyleNorm(dyn.AsSlice())
 }
 
 fun RenderAttrInto(var sb: StringBuilder, attr: Attr) {
@@ -362,7 +777,7 @@ fun RenderAttrInto(var sb: StringBuilder, attr: Attr) {
 	if IsUrlAttrName(attr.name) && !IsSafeUrl(attr.value) {
 		return
 	}
-	if AsciiEqIgnoreCase(attr.name, "style") && !IsSafeInlineStyle(attr.value) {
+	if attr.name.Len() == 5 && AsciiEqIgnoreCase(attr.name, "style") && !IsSafeInlineStyle(attr.value) {
 		return
 	}
 	sb.AppendByte(' ' as U8)
@@ -416,6 +831,16 @@ fun RenderNodeDepth(node: VNode, var sb: StringBuilder, depth: I64) {
 /// Renders `node` directly into `sb` without building any intermediate DOM tree.
 pub fun RenderInto(node: VNode, var sb: StringBuilder) {
 	RenderNodeDepth(node, var sb, 0)
+}
+
+/// Renders `node` directly into a caller-provided UTF-8 byte buffer `dst`, returning bytes appended.
+pub fun RenderIntoBytes(node: VNode, dst: List[U8]) -> I64 {
+	var sb = StringBuilder.WithCapacity(256)
+	RenderNodeDepth(node, var sb, 0)
+	let html = sb.Build()
+	let bs = html.Bytes()
+	dst.AppendSlice(bs)
+	bs.Len()
 }
 
 /// Renders `node` to an HTML string using `initialCap` bytes of builder capacity.

@@ -230,3 +230,26 @@ fun BenchEscapeHtml4KB(b: ^testing.Bench) {
 	b.SetBytes(payload.Len())
 	b.Iter { => b.Keep(EscapeHtml(payload).Len()) }
 }
+
+@Bench
+fun BenchEscapeHtmlBytesInto4KB(b: ^testing.Bench) {
+	let payload = MakeEscapePayload4KB()
+	let dst = List[U8].WithCapacity(8192)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(EscapeHtmlBytesInto(payload, dst))
+	}
+}
+
+@Bench
+fun BenchEscapeHtmlClean4KB(b: ^testing.Bench) {
+	let sb = StringBuilder.WithCapacity(4096)
+	let chunk = "status=ok host=edge-01 region=ap-southeast-1 path=/api/v1/health latency=1.2ms "
+	for sb.Len() + chunk.Len() <= 4096 {
+		sb.Append(chunk)
+	}
+	let payload = sb.Build()
+	b.SetBytes(payload.Len())
+	b.Iter { => b.Keep(EscapeHtml(payload).Len()) }
+}

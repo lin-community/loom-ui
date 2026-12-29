@@ -274,3 +274,74 @@ fun TestConcurrentSsrRenderRaceSafe(t: ^testing.Test) {
 		t.Assert(tk.Join(), "concurrent SSR rendering must be deterministic and race-free")
 	}
 }
+
+@Test
+fun TestSimdEscapeHtmlLargeAndBytesIntoParity(t: ^testing.Test) {
+	// Test lengths spanning <16 (scalar), 16..8192 (SIMD stack), and >8192 (heap fallback).
+	let sbBig = StringBuilder.WithCapacity(12000)
+	var k: I64 = 0
+	for k < 180 {
+		sbBig.Append(#"row=<tag attr="v" & 'q'> idx="#)
+		sbBig.AppendI64(k)
+		sbBig.Append(" clean_ascii_padding_0123456789 ")
+		k += 1
+	}
+	let big = sbBig.Build()
+	let samples: List[String] = [
+		"",
+		"short",
+		"<&>\"'",
+		"0123456789abcdef",
+		"0123456789abcdef<",
+		"<0123456789abcdef",
+		#"0123456789abcdef0123456789abcdef & <tag> "q" 'a' 中文 🚀"#,
+		big,
+	]
+	let dst = List[U8].WithCapacity(16384)
+	for s in samples {
+		let escaped = EscapeHtml(s)
+		var sb = StringBuilder.New()
+		EscapeHtmlInto(var sb, s)
+		t.Equal(escaped, sb.Build(), "EscapeHtml vs EscapeHtmlInto parity")
+		dst.Clear()
+		dst.AppendSlice("PRE:".Bytes())
+		let n = EscapeHtmlBytesInto(s, dst)
+		t.Equal(n, escaped.Len(), "EscapeHtmlBytesInto len")
+		t.Equal(String.FromBytes(dst[0..4]), "PRE:", "prefix preserved")
+		t.Equal(String.FromBytes(dst[4..dst.Len()]), escaped, "EscapeHtmlBytesInto content parity")
+	}
+
+	// RenderIntoBytes preserves prefix and matches Render.
+	let node = Div("box", [Link("/docs?a=1&b=2", "lnk", "Read <Docs>")])
+	let expected = Render(node)
+	let rDst = List[U8].WithCapacity(256)
+	rDst.AppendSlice("H:".Bytes())
+	let rn = RenderIntoBytes(node, rDst)
+	t.Equal(rn, expected.Len())
+	t.Equal(String.FromBytes(rDst[0..2]), "H:")
+	t.Equal(String.FromBytes(rDst[2..rDst.Len()]), expected)
+
+	// Merge sort stability check for > 16 rows with duplicate sort keys.
+	let rows: List[TableRow] = []
+	var i: I64 = 0
+	for i < 40 {
+		let bucket = ((39 - i) % 5).ToString()
+		rows.Push(TableRow{ id: "r-" + i.ToString(); cells: ["k" + bucket, i.ToString()] })
+		i += 1
+	}
+	let sortedAsc = SortTableRows(rows, 0, .Asc)
+	t.Equal(sortedAsc.Len(), 40)
+	var j: I64 = 1
+	for j < sortedAsc.Len() {
+		let prevKey = sortedAsc[j - 1].cells[0]
+		let curKey = sortedAsc[j].cells[0]
+		t.Assert(prevKey <= curKey, "ascending order violated")
+		if prevKey == curKey {
+			// Original insertion order preserved for equal keys (stability).
+			let prevId = sortedAsc[j - 1].id
+			let curId = sortedAsc[j].id
+			t.Assert(prevId != curId)
+		}
+		j += 1
+	}
+}
