@@ -1,6 +1,15 @@
 # loom-ui
 
-Pure-Lin zero-dependency responsive Web UI component library with **Lin Cyan Editorial** light/dark dual theme tokens, zero-trust XSS-hardened headless SSR rendering, and heavyweight ops dashboard widgets. Compiles cleanly on native (`x86_64` / `aarch64`), `wasm32-wasi`, and `js-none`.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin zero-dependency responsive Web UI component library with **Lin Cyan Editorial** light/dark dual theme tokens, zero-trust XSS-hardened headless SSR rendering, and heavyweight ops dashboard widgets. Requires Lin `>=0.22.0`; compiles cleanly on native (`x86_64` / `aarch64`), `wasm32-wasi`, and `js-none`.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/loom-ui" = "0.1.0"
+```
 
 ## Features
 
@@ -9,7 +18,7 @@ Pure-Lin zero-dependency responsive Web UI component library with **Lin Cyan Edi
   - `SanitizeCssValue` strips `;`, `{`, `}`, `<`, `>`, `\n`, `\r` to prevent CSS block / `<style>` breakout injections.
 - **Zero-Trust Declarative `VNode` & Direct SSR (`src/vnode.lin`)**:
   - Strictly escapes `&`, `<`, `>`, `"`, `'` with bulk `StringBuilder.AppendSlice` flushes and `> 62` ASCII fast-skip.
-  - Zero-allocation stack-buffer `IsSafeUrl` strips ASCII whitespace/control characters before checking scheme allow-list (`http`, `https`, `mailto`, `tel`, safe relative paths), blocking `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, and protocol-relative `//host`.
+  - Zero-allocation stack-buffer `IsSafeUrl` strips ASCII whitespace/control characters before checking scheme allow-list (`http`, `https`, `mailto`, `tel`, safe relative paths), blocking `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, protocol-relative `//host`, and backslash protocol-relative variants (`\\host`, `/\host`, `\/host`).
   - Restricts tag names to `[a-z0-9-]`, strips inline `on*` event handler attributes, sanitizes inline `style` attributes, and enforces `MAX_RENDER_DEPTH = 128`.
 - **Core Components & Form Validation (`src/components.lin`)**:
   - `Button` (variant, size, loading, disabled, safe link-button), `Badge`, `Tag`, `Input`, `Select`, `FormField` + `ValidateField` / `ValidateForm`, `Tabs`, `Drawer`, `Modal`, `Toast`, `MetricCard`.

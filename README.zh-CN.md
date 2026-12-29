@@ -1,6 +1,15 @@
 # loom-ui
 
-纯 Lin 零依赖响应式 Web UI 组件库，内置 **Lin Cyan Editorial** 亮/暗双主题 Token、零信任防 XSS 无头 SSR 渲染引擎以及运维大盘重型组件。零 FFI，无缝编译运行于原生（`x86_64` / `aarch64`）、`wasm32-wasi` 与 `js-none`。
+[English](README.md) | 简体中文
+
+纯 Lin 零依赖响应式 Web UI 组件库，内置 **Lin Cyan Editorial** 亮/暗双主题 Token、零信任防 XSS 无头 SSR 渲染引擎以及运维大盘重型组件。要求 Lin `>=0.22.0`，零 FFI，无缝编译运行于原生（`x86_64` / `aarch64`）、`wasm32-wasi` 与 `js-none`。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/loom-ui" = "0.1.0"
+```
 
 ## 核心能力
 
@@ -9,7 +18,7 @@
   - `SanitizeCssValue` 过滤 `;`、`{`、`}`、`<`、`>`、`\n`、`\r`，防止 CSS 声明块与 `<style>` 逃逸注入。
 - **零信任 `VNode` 与直写式 SSR（`src/vnode.lin`）**：
   - 严格转义 `&`、`<`、`>`、`"`、`'`，结合 `b > 62` 快速跳过与 `StringBuilder.AppendSlice` 分段直写。
-  - **零堆分配**栈缓冲 `IsSafeUrl`：先剥离 ASCII 空白与控制字符，再校验白名单协议（`http`/`https`/`mailto`/`tel` 与安全相对路径），严拒 `javascript:`、`vbscript:`、`data:`、`blob:`、`file:` 及协议相对 `//host`。
+  - **零堆分配**栈缓冲 `IsSafeUrl`：先剥离 ASCII 空白与控制字符，再校验白名单协议（`http`/`https`/`mailto`/`tel` 与安全相对路径），严拒 `javascript:`、`vbscript:`、`data:`、`blob:`、`file:`、协议相对 `//host` 及反斜杠变体（`\\host`、`/\host`、`\/host`）。
   - 标签名限定 `[a-z0-9-]`、无条件剥离 `on*` 内联事件属性、过滤危险内联 `style` 并强制 `MAX_RENDER_DEPTH = 128`。
 - **基础组件与表单校验（`src/components.lin`）**：
   - `Button`（变体/尺寸/加载/禁用/安全链接按钮）、`Badge`、`Tag`、`Input`、`Select`、`FormField` + `ValidateField` / `ValidateForm`、`Tabs`、`Drawer`、`Modal`、`Toast`、`MetricCard`。
