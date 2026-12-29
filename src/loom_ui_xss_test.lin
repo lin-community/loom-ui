@@ -1,0 +1,276 @@
+//! Adversarial XSS, URL-scheme obfuscation, attribute/style hardening, form boundary,
+//! and concurrent SSR rendering tests for `loom-ui`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestAdversarialUrlSchemeObfuscationAcrossUrlAttrs(t: ^testing.Test) {
+	let badUrls: List[String] = [
+		"javascript:alert(1)",
+		"JAVASCRIPT:alert(1)",
+		"jAvAsCrIpT:alert(1)",
+		"\x01\x02javascript:alert(1)",
+		"\t\r\njava\tscript:alert(1)",
+		"java\0script:alert(1)",
+		"vbscript:msgbox(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"blob:https://example.com/uuid",
+		"file:///etc/passwd",
+		"//attacker.example/x",
+		"/\\attacker.example/x",
+		"\\/attacker.example/x",
+		#"\\attacker.example/x"#,
+		" \t//attacker.example/x",
+		"customscheme1234567890:payload",
+	]
+	let urlAttrs: List[String] = [
+		"href", "HREF", "src", "action", "formaction", "poster", "xlink:href",
+	]
+	for bad in badUrls {
+		t.Assert(!IsSafeUrl(bad), "must block unsafe URL: " + bad)
+		t.Equal(SanitizeUrl(bad), "")
+		for attrName in urlAttrs {
+			let html = Render(El("a", [NewAttr(attrName, bad)], [Txt("link")]))
+			t.Assert(!html.Contains(attrName + "="), "unsafe URL attr must be stripped: " + attrName)
+		}
+	}
+
+	let safeUrls: List[String] = [
+		"", "/", "/nodes/1?view=metrics#cpu", "./styles/main.css", "../overview", "#anchor",
+		"https://linlang.dev/docs", "http://localhost:8080/api", "mailto:team@linlang.dev",
+		"tel:+8613800138000",
+	]
+	for good in safeUrls {
+		t.Assert(IsSafeUrl(good), "must allow safe URL: " + good)
+		t.Equal(SanitizeUrl(good), good)
+	}
+}
+
+@Test
+fun TestAdversarialTagAttrAndStyleInjection(t: ^testing.Test) {
+	// Invalid or overlong tag names fall back safely to `div`.
+	t.Equal(SanitizeTagName(""), "div")
+	t.Equal(SanitizeTagName("1bad"), "div")
+	t.Equal(SanitizeTagName("div><script>"), "div")
+	t.Equal(SanitizeTagName("a b"), "div")
+	t.Equal(SanitizeTagName("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "div")
+	t.Equal(SanitizeTagName("SECTION"), "section")
+	t.Equal(SanitizeTagName("my-widget-2"), "my-widget-2")
+
+	// Event handlers and malformed attribute names are stripped.
+	let badAttrs: List[String] = [
+		"", "onclick", "ONCLICK", "OnMouseOver", "onfocus", "data-x\"y", "class=evil", "a b", "x<y",
+		"x>y",
+	]
+	for name in badAttrs {
+		t.Assert(!IsSafeAttrName(name), "must reject unsafe attr name: " + name)
+	}
+	t.Assert(IsSafeAttrName("data-node_id"))
+	t.Assert(IsSafeAttrName("aria-label"))
+	t.Assert(IsSafeAttrName("xlink:href"))
+
+	// Dangerous inline styles blocked even with whitespace/case obfuscation.
+	let badStyles: List[String] = [
+		"width: expression(alert(1))",
+		"background: u r l (https://evil.test/track.png)",
+		"background: URL(javascript:alert(1))",
+		"color: red; behavior: javascript:alert(1)",
+		"background: VbScRiPt:foo",
+	]
+	for css in badStyles {
+		let html = Render(El("div", [StyleAttr(css)], [Txt("safe")]))
+		t.Assert(!html.Contains("style="), "dangerous inline style must be stripped")
+	}
+	let safeStyleHtml = Render(El("div", [StyleAttr("color: var(--lui-accent); font-weight: 600")], [Txt("ok")]))
+	t.Assert(safeStyleHtml.Contains(#"style="color: var(--lui-accent); font-weight: 600""#))
+}
+
+@Test
+fun TestDataTableAndAppShellAdversarialXss(t: ^testing.Test) {
+	let xss = #"<script>alert('x')</script>" onclick="evil()"#
+	let cols: List[TableColumn] = [
+		TableColumn{
+			key: "k1"
+			label: "Col " + xss
+			align: .Left
+			sortable: true
+		},
+		TableColumn{
+			key: "k2"
+			label: "Status"
+			align: .Right
+			sortable: false
+		},
+	]
+	let rows: List[TableRow] = [
+		TableRow{ id: "r\"1"; cells: [xss, "<b>ok</b>"] },
+		TableRow{ id: "r2"; cells: ["safe", #"'quoted' & "double""#] },
+	]
+	let tblHtml = RenderDataTable(DataTableProps{
+		id: "tbl\"evil"
+		caption: "Caption " + xss
+		columns: cols
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 10
+		emptyText: xss
+	})
+	t.Assert(!tblHtml.Contains("<script>"))
+	t.Assert(!tblHtml.Contains("<b>ok</b>"))
+	t.Assert(tblHtml.Contains("&lt;script&gt;"))
+	t.Assert(tblHtml.Contains("&lt;b&gt;ok&lt;/b&gt;"))
+
+	let shellHtml = RenderAppShell(AppShellProps{
+		appName: "Ops <script>alert(1)</script>"
+		theme: .Light
+		userRoles: ["admin"]
+		navItems: [
+			NavItem{
+				id: "n1"
+				label: "<img src=x onerror=alert(1)>"
+				href: "java\tscript:alert(2)"
+				badge: "<svg/onload=alert(3)>"
+				requiredRole: "admin"
+				active: true
+			},
+		]
+		breadcrumbs: [BreadcrumbItem{ label: "<script>bc</script>"; href: "//phish.example/login" }]
+		headerActionsHtml: Badge("<script>b</script>", .Warning)
+		content: Div("panel", [Txt("Hello <world>")])
+		sidebarFooter: Span("foot", "<img src=x>")
+	})
+	t.Assert(!shellHtml.Contains("<script>"))
+	t.Assert(!shellHtml.Contains("<img "))
+	t.Assert(!shellHtml.Contains("<svg"))
+	t.Assert(!shellHtml.Contains("javascript:"))
+	t.Assert(!shellHtml.Contains("//phish.example"))
+	t.Assert(shellHtml.Contains("&lt;script&gt;"))
+}
+
+@Test
+fun TestFormValidationAndBoundaryEdgeCases(t: ^testing.Test) {
+	let specs: List[FormFieldSpec] = [
+		FormFieldSpec{
+			id: "user"
+			name: "user"
+			label: "Username"
+			kind: .Text
+			placeholder: "alice"
+			rule: FieldRule{
+				required: true
+				minLen: 3
+				maxLen: 8
+				isEmail: false
+			}
+		},
+		FormFieldSpec{
+			id: "mail"
+			name: "mail"
+			label: "Email"
+			kind: .Email
+			placeholder: "a@b.c"
+			rule: FieldRule{
+				required: true
+				minLen: 0
+				maxLen: 0
+				isEmail: true
+			}
+		},
+	]
+	// Exact minLen and maxLen succeed.
+	t.Assert(ValidateForm(specs, ["abc", "a@b.c"]).valid)
+	t.Assert(ValidateForm(specs, ["12345678", "user@linlang.dev"]).valid)
+	// Below minLen / above maxLen / bad emails fail cleanly.
+	t.Assert(!ValidateForm(specs, ["ab", "a@b.c"]).valid)
+	t.Assert(!ValidateForm(specs, ["123456789", "a@b.c"]).valid)
+	t.Assert(!ValidateForm(specs, ["alice", "@b.c"]).valid)
+	t.Assert(!ValidateForm(specs, ["alice", "a@"]).valid)
+	t.Assert(!ValidateForm(specs, ["alice", "a@b"]).valid)
+	// Fewer values than specs handled gracefully without out-of-bounds panic.
+	let shortVals = ValidateForm(specs, ["alice"])
+	t.Assert(!shortVals.valid)
+	t.Equal(shortVals.errors.Len(), 1)
+}
+
+@Test
+fun TestUnicodeAndZeroAllocEscapeHtmlParity(t: ^testing.Test) {
+	let samples: List[String] = [
+		"",
+		"plain ASCII 0123456789",
+		"中文 🚀 日本語 한국어",
+		"&<>\"'",
+		#"prefix & middle < 中文 > "quote" 'apos' 🚀 suffix"#,
+	]
+	for s in samples {
+		let a = EscapeHtml(s)
+		var sb = StringBuilder.New()
+		EscapeHtmlInto(var sb, s)
+		t.Equal(a, sb.Build())
+	}
+	// Empty & Fragment rendering.
+	t.Equal(Render(.Empty), "")
+	t.Equal(Render(Frag([.Empty, Txt("中文"), Span("cls", "<ok>")])), #"中文<span class="cls">&lt;ok&gt;</span>"#)
+	t.Equal(Render(VoidEl("br", [ClassAttr("sep")])), #"<br class="sep" />"#)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentSsrRenderRaceSafe(t: ^testing.Test) {
+	let cols: List[TableColumn] = [
+		TableColumn{
+			key: "k"
+			label: "Key"
+			align: .Left
+			sortable: true
+		},
+		TableColumn{
+			key: "v"
+			label: "Val"
+			align: .Right
+			sortable: false
+		},
+	]
+	let rows: List[TableRow] = [
+		TableRow{ id: "1"; cells: ["alpha", "10"] },
+		TableRow{ id: "2"; cells: ["beta<x>", "20"] },
+	]
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 20 {
+				let tbl = RenderDataTable(DataTableProps{
+					id: "t-" + wid.ToString()
+					caption: "Workers"
+					columns: cols
+					rows: rows
+					sortCol: 0
+					sortDir: .Asc
+					page: 1
+					pageSize: 10
+					emptyText: "none"
+				})
+				if !tbl.Contains("beta&lt;x&gt;") {
+					ok = false
+				}
+				let css = GenerateThemeCss(if (wid + i) % 2 == 0 { .Light } else { .Dark })
+				if !css.Contains("--lui-accent:") {
+					ok = false
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	for tk in tasks {
+		t.Assert(tk.Join(), "concurrent SSR rendering must be deterministic and race-free")
+	}
+}
