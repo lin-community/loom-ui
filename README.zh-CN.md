@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/loom-ui" = "0.1.2"
+"lin-community/loom-ui" = "0.1.5"
 ```
 
 ## 核心能力
@@ -30,16 +30,16 @@
 
 ## 基准测试
 
-实测环境：`aarch64-macos`、**Lin `0.22.0-rc.1`**、`lin bench --opt speed --samples 5 --time 200ms`（保留全部 XSS/URL/style/深度校验）：
+实测环境：`aarch64-macos`、**Lin `0.22.0`**、`lin bench --opt speed --samples 3 --time 100ms`（保留全部 XSS/URL/style/深度校验）：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 吞吐率 | B/op（`0.1.1` -> `0.1.2`） | allocs/op |
+| 基准项 | `0.1.1` 基线 | `0.1.5` 优化后 | 加速比 | 吞吐率 | B/op（`0.1.1` -> `0.1.5`） | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchRenderDataTable100Rows` | `68.5 us` | **`36.4 us`** | **1.88×** | - | `74.2 KB` -> **`35.6 KB`**（-52%） | `7` -> **`6`** |
-| `BenchRenderTreeView200Nodes` | `51.7 us` | **`30.1 us`** | **1.72×** | - | `94.0 KB` -> **`47.2 KB`**（-50%） | `6` -> **`2`** |
-| `BenchRenderAppShellDashboard` | `11.0 us` | **`7.6 us`** | **1.45×** | - | `7.2 KB` -> **`4.0 KB`**（-44%） | `6` -> **`2`** |
-| `BenchEscapeHtml4KB`（密集 XSS） | `12.3 us` | **`6.7 us`** | **1.84×** | **`585.9 MB/s`** | `8.0 KB` -> **`5.5 KB`**（-31%） | `1` -> **`1`** |
-| `BenchEscapeHtmlBytesInto4KB` | — | **`6.0 us`** | **2.05×** | **`651.7 MB/s`** | **`0 B`** | **`0`** |
-| `BenchEscapeHtmlClean4KB`（纯文本） | — | **`297.6 ns`** | — | **`12.61 GB/s`** | **`0 B`** | **`0`** |
+| `BenchRenderDataTable100Rows` | `68.5 us` | **`47.0 us`** | **1.46×** | - | `74.2 KB` -> **`35.6 KB`**（-52%） | `7` -> **`6`** |
+| `BenchRenderTreeView200Nodes` | `51.7 us` | **`39.4 us`** | **1.31×** | - | `94.0 KB` -> **`47.2 KB`**（-50%） | `6` -> **`2`** |
+| `BenchRenderAppShellDashboard` | `11.0 us` | **`9.2 us`** | **1.20×** | - | `7.2 KB` -> **`4.0 KB`**（-44%） | `6` -> **`2`** |
+| `BenchEscapeHtml4KB`（密集 XSS） | `12.3 us` | **`8.1 us`** | **1.52×** | **`478.4 MB/s`** | `8.0 KB` -> **`5.5 KB`**（-31%） | `1` -> **`1`** |
+| `BenchEscapeHtmlBytesInto4KB` | — | **`7.3 us`** | **1.68×** | **`533.3 MB/s`** | **`0 B`** | **`0`** |
+| `BenchEscapeHtmlClean4KB`（纯文本） | — | **`445.8 ns`** | — | **`8.42 GB/s`** | **`0 B`** | **`0`** |
 
 ## 许可证
 

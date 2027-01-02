@@ -63,6 +63,10 @@ jobs:
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
+      - name: Run tests with UBSan
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
+
       - name: Pure-Lin and file-size gate
         if: runner.os == 'Linux'
         shell: bash
