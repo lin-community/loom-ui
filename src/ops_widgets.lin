@@ -1,0 +1,387 @@
+//! Operations dashboard widgets: `TreeView`, `TerminalView`, and RBAC-filtered `AppShell`.
+
+// --- TreeView ---
+
+pub const DEFAULT_TREE_MAX_DEPTH: I64 = 32
+pub const HARD_TREE_MAX_DEPTH: I64 = 64
+
+pub struct TreeNode {
+	pub id: String
+	pub label: String
+	pub badge: String
+	pub href: String
+	pub expanded: Bool
+	pub selected: Bool
+	pub children: List[TreeNode]
+}
+
+pub struct TreeViewProps {
+	pub id: String
+	pub roots: List[TreeNode]
+	pub maxDepth: I64
+	pub ariaLabel: String
+}
+
+fun EffectiveTreeMaxDepth(requested: I64) -> I64 {
+	if requested < 1 {
+		DEFAULT_TREE_MAX_DEPTH
+	} else if requested > HARD_TREE_MAX_DEPTH {
+		HARD_TREE_MAX_DEPTH
+	} else {
+		requested
+	}
+}
+
+fun CountVisibleTreeNodes(nodes: List[TreeNode], depth: I64, maxDepth: I64) -> I64 {
+	var total: I64 = 0
+	var i: I64 = 0
+	let n = nodes.Len()
+	for i < n {
+		total += 1
+		if depth < maxDepth && nodes[i].expanded && nodes[i].children.Len() > 0 {
+			total += CountVisibleTreeNodes(nodes[i].children, depth + 1, maxDepth)
+		}
+		i += 1
+	}
+	total
+}
+
+fun RenderTreeNodeInto(node: TreeNode, depth: I64, maxDepth: I64, var sb: StringBuilder) {
+	if depth >= maxDepth {
+		sb.Append(#"<li role="treeitem" class="lui-tree-truncated" data-depth-limit="true">...</li>"#)
+		return
+	}
+	let hasChildren = node.children.Len() > 0
+	if node.selected {
+		sb.Append(#"<li role="treeitem" class="lui-tree-item lui-tree-selected" data-node-id=""#)
+	} else {
+		sb.Append(#"<li role="treeitem" class="lui-tree-item" data-node-id=""#)
+	}
+	EscapeHtmlInto(var sb, node.id)
+	if hasChildren {
+		if node.selected {
+			if node.expanded {
+				sb.Append(#"" aria-selected="true" aria-expanded="true"><div class="lui-tree-row">"#)
+			} else {
+				sb.Append(#"" aria-selected="true" aria-expanded="false"><div class="lui-tree-row">"#)
+			}
+		} else {
+			if node.expanded {
+				sb.Append(#"" aria-selected="false" aria-expanded="true"><div class="lui-tree-row">"#)
+			} else {
+				sb.Append(#"" aria-selected="false" aria-expanded="false"><div class="lui-tree-row">"#)
+			}
+		}
+	} else if node.selected {
+		sb.Append(#"" aria-selected="true"><div class="lui-tree-row">"#)
+	} else {
+		sb.Append(#"" aria-selected="false"><div class="lui-tree-row">"#)
+	}
+	if node.href.Len() > 0 && IsSafeUrl(node.href) {
+		sb.Append(#"<a class="lui-tree-link" href=""#)
+		EscapeHtmlInto(var sb, node.href)
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, node.label)
+		sb.Append("</a>")
+	} else {
+		sb.Append(#"<span class="lui-tree-label">"#)
+		EscapeHtmlInto(var sb, node.label)
+		sb.Append("</span>")
+	}
+	if node.badge.Len() > 0 {
+		sb.Append(#"<span class="lui-badge lui-tone-neutral">"#)
+		EscapeHtmlInto(var sb, node.badge)
+		sb.Append("</span>")
+	}
+	sb.Append("</div>")
+	if hasChildren && node.expanded {
+		sb.Append(#"<ul role="group" class="lui-tree-group">"#)
+		var i: I64 = 0
+		for i < node.children.Len() {
+			RenderTreeNodeInto(node.children[i], depth + 1, maxDepth, var sb)
+			i += 1
+		}
+		sb.Append("</ul>")
+	}
+	sb.Append("</li>")
+}
+
+/// Renders a depth-bounded `TreeView` directly to `sb` (prevents nesting DoS bombs).
+pub fun RenderTreeViewInto(props: TreeViewProps, var sb: StringBuilder) {
+	let maxDepth = EffectiveTreeMaxDepth(props.maxDepth)
+	sb.Append(#"<ul role="tree" class="lui-tree""#)
+	if props.id.Len() > 0 {
+		sb.Append(" id=\"")
+		EscapeHtmlInto(var sb, props.id)
+		sb.AppendByte('"' as U8)
+	}
+	if props.ariaLabel.Len() > 0 {
+		sb.Append(" aria-label=\"")
+		EscapeHtmlInto(var sb, props.ariaLabel)
+		sb.AppendByte('"' as U8)
+	}
+	sb.AppendByte('>' as U8)
+	var i: I64 = 0
+	for i < props.roots.Len() {
+		RenderTreeNodeInto(props.roots[i], 0, maxDepth, var sb)
+		i += 1
+	}
+	sb.Append("</ul>")
+}
+
+/// Renders a depth-bounded `TreeView` directly into an HTML string.
+pub fun RenderTreeView(props: TreeViewProps) -> String {
+	let maxDepth = EffectiveTreeMaxDepth(props.maxDepth)
+	let visNodes = CountVisibleTreeNodes(props.roots, 0, maxDepth)
+	let estCap = 256 + visNodes * 240
+	var sb = StringBuilder.WithCapacity(if estCap > 262144 { 262144 } else { estCap })
+	RenderTreeViewInto(props, var sb)
+	sb.Build()
+}
+
+// --- TerminalView ---
+
+pub enum TerminalLineKind {
+	Output
+	Input
+	Error
+	System
+}
+
+def TerminalLineKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Output => "output"
+			.Input => "input"
+			.Error => "error"
+			.System => "system"
+		}
+	}
+}
+
+pub struct TerminalLine {
+	pub text: String
+	pub kind: TerminalLineKind
+}
+
+pub struct TerminalViewProps {
+	pub id: String
+	pub title: String
+	pub host: String
+	pub connected: Bool
+	pub lines: List[TerminalLine]
+	pub maxLines: I64
+}
+
+/// Renders a safe, HTML-escaped monospace terminal panel (suitable for WebSSH output).
+pub fun RenderTerminalViewInto(props: TerminalViewProps, var sb: StringBuilder) {
+	let total = props.lines.Len()
+	let capLines = if props.maxLines < 1 {
+		total
+	} else {
+		props.maxLines
+	}
+	let start = if total > capLines {
+		total - capLines
+	} else {
+		0
+	}
+
+	sb.Append(#"<section class="lui-terminal""#)
+	if props.id.Len() > 0 {
+		sb.Append(" id=\"")
+		EscapeHtmlInto(var sb, props.id)
+		sb.AppendByte('"' as U8)
+	}
+	sb.Append(#" aria-label="Terminal"><div class="lui-terminal-header"><span class="lui-terminal-title">"#)
+	EscapeHtmlInto(var sb, if props.title.Len() > 0 {
+		props.title
+	} else {
+		"Terminal"
+	})
+	sb.Append("</span>")
+	if props.host.Len() > 0 {
+		sb.Append(#"<span class="lui-terminal-host">"#)
+		EscapeHtmlInto(var sb, props.host)
+		sb.Append("</span>")
+	}
+	sb.Append("<span class=\"lui-badge ")
+	sb.Append(if props.connected {
+		"lui-tone-success\">Connected"
+	} else {
+		"lui-tone-danger\">Disconnected"
+	})
+	sb.Append(#"</span></div><pre class="lui-terminal-body" role="log"><code>"#)
+	var i = start
+	for i < total {
+		let line = props.lines[i]
+		sb.Append("<span class=\"lui-term-line lui-term-")
+		sb.Append(line.kind.ToString())
+		sb.Append("\">")
+		EscapeHtmlInto(var sb, line.text)
+		sb.Append("\n</span>")
+		i += 1
+	}
+	sb.Append("</code></pre></section>")
+}
+
+/// Renders a safe monospace `TerminalView` directly into an HTML string.
+pub fun RenderTerminalView(props: TerminalViewProps) -> String {
+	var sb = StringBuilder.WithCapacity(512 + props.lines.Len() * 64)
+	RenderTerminalViewInto(props, var sb)
+	sb.Build()
+}
+
+// --- AppShell with RBAC navigation filtering ---
+
+pub struct NavItem {
+	pub id: String
+	pub label: String
+	pub href: String
+	pub badge: String
+	pub requiredRole: String
+	pub active: Bool
+}
+
+pub struct BreadcrumbItem {
+	pub label: String
+	pub href: String
+}
+
+pub struct AppShellProps {
+	pub appName: String
+	pub theme: ThemeMode
+	pub userRoles: List[String]
+	pub navItems: List[NavItem]
+	pub breadcrumbs: List[BreadcrumbItem]
+	pub headerActionsHtml: VNode
+	pub content: VNode
+	pub sidebarFooter: VNode
+}
+
+/// Returns `true` iff `userRoles` satisfies `requiredRole`.
+/// Empty `requiredRole` is public; `"*"` in `userRoles` acts as wildcard admin.
+pub fun HasRequiredRole(userRoles: List[String], requiredRole: String) -> Bool {
+	if requiredRole.Len() == 0 {
+		return true
+	}
+	var i: I64 = 0
+	for i < userRoles.Len() {
+		let r = userRoles[i]
+		if r == requiredRole || r == "*" {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Filters sidebar navigation entries by RBAC role requirements (fail-closed).
+pub fun FilterNavByRoles(items: List[NavItem], userRoles: List[String]) -> List[NavItem] {
+	let out: List[NavItem] = []
+	var i: I64 = 0
+	for i < items.Len() {
+		if HasRequiredRole(userRoles, items[i].requiredRole) {
+			out.Push(items[i])
+		}
+		i += 1
+	}
+	out
+}
+
+/// Renders the responsive `AppShell` dashboard layout directly to `sb`.
+pub fun RenderAppShellInto(props: AppShellProps, var sb: StringBuilder) {
+	let nextTheme = match props.theme {
+		.Light => "dark"
+		.Dark => "light"
+	}
+
+	sb.Append(#"<div class="lui-shell" data-theme=""#)
+	sb.Append(props.theme.ToString())
+	sb.Append(#""><aside class="lui-sidebar"><div class="lui-brand">"#)
+	EscapeHtmlInto(var sb, props.appName)
+	sb.Append(#"</div><nav class="lui-nav" aria-label="Primary">"#)
+	var ni: I64 = 0
+	for ni < props.navItems.Len() {
+		let item = props.navItems[ni]
+		if !HasRequiredRole(props.userRoles, item.requiredRole) {
+			ni += 1
+			continue
+		}
+		let safeHref = IsSafeUrl(item.href)
+		if item.active {
+			sb.Append(#"<a class="lui-nav-item lui-nav-active" data-nav-id=""#)
+		} else {
+			sb.Append(#"<a class="lui-nav-item" data-nav-id=""#)
+		}
+		EscapeHtmlInto(var sb, item.id)
+		sb.AppendByte('"' as U8)
+		if item.active {
+			sb.Append(#" aria-current="page""#)
+		}
+		if safeHref && item.href.Len() > 0 {
+			sb.Append(" href=\"")
+			EscapeHtmlInto(var sb, item.href)
+			sb.AppendByte('"' as U8)
+		}
+		sb.Append("><span>")
+		EscapeHtmlInto(var sb, item.label)
+		sb.Append("</span>")
+		if item.badge.Len() > 0 {
+			sb.Append(#"<span class="lui-badge lui-tone-accent">"#)
+			EscapeHtmlInto(var sb, item.badge)
+			sb.Append("</span>")
+		}
+		sb.Append("</a>")
+		ni += 1
+	}
+	sb.Append(#"</nav><div class="lui-sidebar-footer">"#)
+	RenderInto(props.sidebarFooter, var sb)
+	sb.Append(#"</div></aside><div class="lui-main-col"><header class="lui-topbar">"#)
+	sb.Append(#"<nav class="lui-breadcrumbs" aria-label="Breadcrumb"><ol>"#)
+	var bi: I64 = 0
+	for bi < props.breadcrumbs.Len() {
+		let bc = props.breadcrumbs[bi]
+		sb.Append("<li>")
+		if bc.href.Len() > 0 && IsSafeUrl(bc.href) && bi + 1 < props.breadcrumbs.Len() {
+			sb.Append("<a href=\"")
+			EscapeHtmlInto(var sb, bc.href)
+			sb.Append("\">")
+			EscapeHtmlInto(var sb, bc.label)
+			sb.Append("</a>")
+		} else {
+			let cur = if bi + 1 == props.breadcrumbs.Len() {
+				#" aria-current="page""#
+			} else {
+				""
+			}
+			sb.Append("<span")
+			sb.Append(cur)
+			sb.AppendByte('>' as U8)
+			EscapeHtmlInto(var sb, bc.label)
+			sb.Append("</span>")
+		}
+		sb.Append("</li>")
+		bi += 1
+	}
+	sb.Append(#"</ol></nav><div class="lui-topbar-actions">"#)
+	RenderInto(props.headerActionsHtml, var sb)
+	sb.Append(#"<button type="button" class="lui-btn lui-btn-ghost lui-btn-sm lui-theme-toggle" data-target-theme=""#)
+	sb.Append(nextTheme)
+	sb.Append(#"" aria-label="Toggle theme">"#)
+	sb.Append(if props.theme == .Light {
+		"Dark"
+	} else {
+		"Light"
+	})
+	sb.Append(#"</button></div></header><main class="lui-content">"#)
+	RenderInto(props.content, var sb)
+	sb.Append("</main></div></div>")
+}
+
+/// Renders the responsive `AppShell` dashboard layout directly into an HTML string.
+pub fun RenderAppShell(props: AppShellProps) -> String {
+	var sb = StringBuilder.WithCapacity(4096)
+	RenderAppShellInto(props, var sb)
+	sb.Build()
+}

@@ -1,0 +1,428 @@
+//! SIMD-accelerated HTML escaping (`&`, `<`, `>`, `"`, `'`) with zero-allocation clean fast paths.
+
+import core.bits
+import core.mem
+import core.simd
+
+/// SIMD `U8x16` pass counting total extra bytes needed to HTML-escape `[0, n)`.
+/// Returns `0` when the input contains none of `&`, `<`, `>`, `"`, `'`.
+// SAFETY: caller must ensure `bp` points to at least `n` readable bytes.
+@NoGC
+unsafe fun HtmlEscapedExtraPtr(bp: *U8, n: I64) -> I64 {
+	var i: I64 = 0
+	var extra: I64 = 0
+	let vAmp = simd.U8x16.Splat(b'&')
+	let vLt = simd.U8x16.Splat(b'<')
+	let vGt = simd.U8x16.Splat(b'>')
+	let vQuot = simd.U8x16.Splat(b'"')
+	let vApos = simd.U8x16.Splat(b'\'')
+	let vZero = simd.U8x16.Splat(0u8)
+	for n - i >= 16 {
+		// SAFETY: `n - i >= 16` guarantees 16 readable bytes at `bp + i`.
+		let v = unsafe { simd.U8x16.Load(bp + i) }
+		var m = v.BitXor(vAmp)
+			.Min(v.BitXor(vLt))
+			.Min(v.BitXor(vGt))
+			.Min(v.BitXor(vQuot))
+			.Min(v.BitXor(vApos))
+			.EqMask(vZero)
+		for m != 0u32 {
+			let bit = bits.TrailingZeros32(m) as I64
+			// SAFETY: `0 <= bit < 16` and `i + 16 <= n`, so `bp + i + bit` is in bounds.
+			let b = unsafe { *(bp + i + bit) }
+			if b == b'<' || b == b'>' {
+				extra += 3
+			} else if b == b'&' || b == b'\'' {
+				extra += 4
+			} else {
+				extra += 5
+			}
+			m = m & m - 1u32
+		}
+		i += 16
+	}
+	for i < n {
+		// SAFETY: `0 <= i < n` keeps `bp + i` within `[0, n)`.
+		let b = unsafe { *(bp + i) }
+		if b <= 62u8 {
+			if b == b'<' || b == b'>' {
+				extra += 3
+			} else if b == b'&' || b == b'\'' {
+				extra += 4
+			} else if b == b'"' {
+				extra += 5
+			}
+		}
+		i += 1
+	}
+	extra
+}
+
+/// SIMD `U8x16` direct-write HTML escaper: copies clean 16-byte chunks via `U8x16.Store`
+/// and drains per-chunk special bitmasks directly into `dst`.
+// SAFETY: caller must ensure `src` has `n` readable bytes and `dst` has at least `n + extra` writable bytes.
+@NoGC
+unsafe fun WriteEscapedHtmlPtr(src: *U8, n: I64, dst: *U8) -> I64 {
+	var i: I64 = 0
+	var out: I64 = 0
+	let vAmp = simd.U8x16.Splat(b'&')
+	let vLt = simd.U8x16.Splat(b'<')
+	let vGt = simd.U8x16.Splat(b'>')
+	let vQuot = simd.U8x16.Splat(b'"')
+	let vApos = simd.U8x16.Splat(b'\'')
+	let vZero = simd.U8x16.Splat(0u8)
+	for n - i >= 16 {
+		// SAFETY: `n - i >= 16` guarantees 16 readable bytes at `src + i`.
+		let v = unsafe { simd.U8x16.Load(src + i) }
+		var m = v.BitXor(vAmp)
+			.Min(v.BitXor(vLt))
+			.Min(v.BitXor(vGt))
+			.Min(v.BitXor(vQuot))
+			.Min(v.BitXor(vApos))
+			.EqMask(vZero)
+		if m == 0u32 {
+			// SAFETY: all 16 bytes are clean; `dst + out` has at least 16 writable bytes remaining.
+			unsafe {
+				v.Store(dst + out)
+			}
+			out += 16
+			i += 16
+			continue
+		}
+		var pos: I64 = 0
+		for m != 0u32 {
+			let bit = bits.TrailingZeros32(m) as I64
+			for pos < bit {
+				// SAFETY: `pos < bit < 16` and `dst` has capacity `n + extra`.
+				unsafe {
+					*(dst + out) = *(src + i + pos)
+				}
+				out += 1
+				pos += 1
+			}
+			// SAFETY: `0 <= bit < 16` and `dst` has room for up to 6 entity bytes per special byte.
+			unsafe {
+				let b = *(src + i + bit)
+				if b == b'&' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'a'
+					*(dst + out + 2) = b'm'
+					*(dst + out + 3) = b'p'
+					*(dst + out + 4) = b';'
+					out += 5
+				} else if b == b'<' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'l'
+					*(dst + out + 2) = b't'
+					*(dst + out + 3) = b';'
+					out += 4
+				} else if b == b'>' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'g'
+					*(dst + out + 2) = b't'
+					*(dst + out + 3) = b';'
+					out += 4
+				} else if b == b'"' {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'q'
+					*(dst + out + 2) = b'u'
+					*(dst + out + 3) = b'o'
+					*(dst + out + 4) = b't'
+					*(dst + out + 5) = b';'
+					out += 6
+				} else {
+					*(dst + out) = b'&'
+					*(dst + out + 1) = b'#'
+					*(dst + out + 2) = b'3'
+					*(dst + out + 3) = b'9'
+					*(dst + out + 4) = b';'
+					out += 5
+				}
+			}
+			pos = bit + 1
+			m = m & m - 1u32
+		}
+		for pos < 16 {
+			// SAFETY: `pos < 16` and `dst` has remaining capacity for clean tail bytes.
+			unsafe {
+				*(dst + out) = *(src + i + pos)
+			}
+			out += 1
+			pos += 1
+		}
+		i += 16
+	}
+	for i < n {
+		// SAFETY: `0 <= i < n` and `dst` has capacity `n + extra`.
+		unsafe {
+			let b = *(src + i)
+			if b == b'&' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'a'
+				*(dst + out + 2) = b'm'
+				*(dst + out + 3) = b'p'
+				*(dst + out + 4) = b';'
+				out += 5
+			} else if b == b'<' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'l'
+				*(dst + out + 2) = b't'
+				*(dst + out + 3) = b';'
+				out += 4
+			} else if b == b'>' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'g'
+				*(dst + out + 2) = b't'
+				*(dst + out + 3) = b';'
+				out += 4
+			} else if b == b'"' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'q'
+				*(dst + out + 2) = b'u'
+				*(dst + out + 3) = b'o'
+				*(dst + out + 4) = b't'
+				*(dst + out + 5) = b';'
+				out += 6
+			} else if b == b'\'' {
+				*(dst + out) = b'&'
+				*(dst + out + 1) = b'#'
+				*(dst + out + 2) = b'3'
+				*(dst + out + 3) = b'9'
+				*(dst + out + 4) = b';'
+				out += 5
+			} else {
+				*(dst + out) = b
+				out += 1
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+/// Appends HTML-escaped text to `sb` using SIMD `U8x16` scanning and bulk slice flushes over clean runs.
+/// Escapes `&`, `<`, `>`, `"`, and `'`.
+pub fun EscapeHtmlInto(var sb: StringBuilder, s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
+	if n < 16 {
+		var i: I64 = 0
+		var flushFrom: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
+				if i > flushFrom {
+					sb.AppendSlice(bytes[flushFrom..i])
+				}
+				if b == b'&' {
+					sb.Append("&amp;")
+				} else if b == b'<' {
+					sb.Append("&lt;")
+				} else if b == b'>' {
+					sb.Append("&gt;")
+				} else if b == b'"' {
+					sb.Append("&quot;")
+				} else {
+					sb.Append("&#39;")
+				}
+				flushFrom = i + 1
+			}
+			i += 1
+		}
+		if flushFrom == 0 {
+			sb.Append(s)
+		} else if flushFrom < n {
+			sb.AppendSlice(bytes[flushFrom..n])
+		}
+		return
+	}
+	var extra: I64 = 0
+	fixed (bytes) {
+		// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+		unsafe {
+			extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+		}
+	}
+	if extra == 0 {
+		sb.Append(s)
+		return
+	}
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` writes all `written` bytes before `stackBuf[0..written]` is read.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
+		}
+		sb.AppendSlice(stackBuf[0..written])
+		return
+	}
+	var i: I64 = 0
+	var flushFrom: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
+			if i > flushFrom {
+				sb.AppendSlice(bytes[flushFrom..i])
+			}
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else if b == b'>' {
+				sb.Append("&gt;")
+			} else if b == b'"' {
+				sb.Append("&quot;")
+			} else {
+				sb.Append("&#39;")
+			}
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom < n {
+		sb.AppendSlice(bytes[flushFrom..n])
+	}
+}
+
+/// Appends HTML-escaped UTF-8 bytes of `s` directly into `dst`, returning bytes appended.
+pub fun EscapeHtmlBytesInto(s: String, dst: List[U8]) -> I64 {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return 0
+	}
+	var extra: I64 = 0
+	if n < 16 {
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 {
+				if b == b'<' || b == b'>' {
+					extra += 3
+				} else if b == b'&' || b == b'\'' {
+					extra += 4
+				} else if b == b'"' {
+					extra += 5
+				}
+			}
+			i += 1
+		}
+	} else {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+			unsafe {
+				extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+			}
+		}
+	}
+	if extra == 0 {
+		dst.AppendSlice(bytes)
+		return n
+	}
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` initializes all `written` bytes before `stackBuf[0..written]` is read.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
+		}
+		dst.AppendSlice(stackBuf[0..written])
+		return written
+	}
+	let startLen = dst.Len()
+	dst.Reserve(outLen)
+	var i: I64 = 0
+	var flushFrom: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b <= 62u8 && (b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'') {
+			if i > flushFrom {
+				dst.AppendSlice(bytes[flushFrom..i])
+			}
+			if b == b'&' {
+				dst.AppendSlice("&amp;".Bytes())
+			} else if b == b'<' {
+				dst.AppendSlice("&lt;".Bytes())
+			} else if b == b'>' {
+				dst.AppendSlice("&gt;".Bytes())
+			} else if b == b'"' {
+				dst.AppendSlice("&quot;".Bytes())
+			} else {
+				dst.AppendSlice("&#39;".Bytes())
+			}
+			flushFrom = i + 1
+		}
+		i += 1
+	}
+	if flushFrom < n {
+		dst.AppendSlice(bytes[flushFrom..n])
+	}
+	dst.Len() - startLen
+}
+
+/// Returns the HTML-escaped copy of `s` (zero extra allocation when clean).
+pub fun EscapeHtml(s: String) -> String {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return s
+	}
+	var extra: I64 = 0
+	if n < 16 {
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if b <= 62u8 {
+				if b == b'<' || b == b'>' {
+					extra += 3
+				} else if b == b'&' || b == b'\'' {
+					extra += 4
+				} else if b == b'"' {
+					extra += 5
+				}
+			}
+			i += 1
+		}
+	} else {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed` for `[0, n)`.
+			unsafe {
+				extra = HtmlEscapedExtraPtr(bytes.AsPtr(), n)
+			}
+		}
+	}
+	if extra == 0 {
+		return s
+	}
+	let outLen = n + extra
+	if outLen <= 8192 {
+		// SAFETY: `WriteEscapedHtmlPtr` initializes all `written` bytes before `String.FromBytes` reads them.
+		let stackBuf: Array[U8, 8192] = unsafe { mem.Uninit[Array[U8, 8192]]() }
+		var written: I64 = 0
+		let outSlice = stackBuf.AsSlice()
+		fixed (bytes, outSlice) {
+			// SAFETY: `bytes` and `outSlice` are pinned for `[0, n)` and `[0, 8192)` (`8192 >= outLen`).
+			unsafe {
+				written = WriteEscapedHtmlPtr(bytes.AsPtr(), n, outSlice.AsPtr())
+			}
+		}
+		return String.FromBytes(stackBuf[0..written])
+	}
+	var sb = StringBuilder.WithCapacity(outLen)
+	EscapeHtmlInto(var sb, s)
+	sb.Build()
+}
